@@ -16,7 +16,6 @@ from telegram import (
     BotCommand,
     KeyboardButton,
     ReplyKeyboardMarkup,
-    ReplyKeyboardRemove,
     Update,
 )
 from telegram.constants import ParseMode
@@ -49,6 +48,22 @@ THIRD_BOT_TOKEN: str = (
     or os.getenv("DYNAMIC_BOT_TOKEN", "").strip()
 )
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
+DEEPSEEK_API_KEY: str = (
+    os.getenv("DEPLOY_API_KEY", "").strip()
+    or os.getenv("DEEPSEEK_API_KEY", "").strip()
+    or os.getenv("PORTAL_KEY", "").strip()
+)
+DEEPSEEK_API_URL: str = (
+    os.getenv(
+        "DEPLOY_API_URL",
+        "https://api-sf1-cdn.deploy.com/api/v1/chat/completions",
+    ).strip()
+    or "https://api-sf1-cdn.deploy.com/api/v1/chat/completions"
+)
+DEEPSEEK_MODEL: str = (
+    os.getenv("DEPLOY_MODEL", "deepseek-ai/deepseek-v4.1-flash-1017").strip()
+    or "deepseek-ai/deepseek-v4.1-flash-1017"
+)
 ADMIN_TG_ID: int = int(
     os.getenv("ADMIN_TG_ID", "1390658041").strip() or "1390658041"
 )
@@ -64,6 +79,8 @@ BACKUP_DIR = os.path.join(BASE_DIR, "bot_backups")
 IST = timezone(timedelta(hours=5, minutes=30))
 GROQ_CHAT_URL: str = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS_URL: str = "https://api.groq.com/openai/v1/models"
+
+VALID_AI_MODES = ("auto", "deepseek", "groq")
 
 _SMALL_CAPS = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -90,6 +107,7 @@ DEFAULT_CUSTOM_CONFIG: dict[str, str] = {
     "btn_story": "📜 Murim Story Mode",
     "btn_sync": "🔄 Sync Bots",
     "btn_admin": "👑 Admin Panel",
+    "ai_provider_mode": "auto",
     "bot1_theme": "obsidian",
     "bot1_notif_style": "detailed",
     "bot1_refresh_sec": "60",
@@ -217,6 +235,8 @@ def get_custom_config() -> dict[str, str]:
             conn.close()
     except Exception as exc:
         logger.warning("get_custom_config error: %s", exc)
+    if cfg.get("ai_provider_mode") not in VALID_AI_MODES:
+        cfg["ai_provider_mode"] = "auto"
     return cfg
 
 
@@ -250,6 +270,25 @@ def push_customization_to_db(key: str, val: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def get_ai_provider_mode() -> str:
+    mode = get_custom_config().get("ai_provider_mode", "auto").strip().lower()
+    return mode if mode in VALID_AI_MODES else "auto"
+
+
+def set_ai_provider_mode(mode: str) -> str:
+    clean = mode.strip().lower()
+    if clean not in VALID_AI_MODES:
+        clean = "auto"
+    push_customization_to_db("ai_provider_mode", clean)
+    return clean
+
+
+def cycle_ai_provider_mode() -> str:
+    cur = get_ai_provider_mode()
+    nxt = VALID_AI_MODES[(VALID_AI_MODES.index(cur) + 1) % len(VALID_AI_MODES)]
+    return set_ai_provider_mode(nxt)
 
 
 def sync_bots_db() -> dict[str, Any]:
@@ -337,10 +376,94 @@ def sync_bots_db() -> dict[str, Any]:
 
 
 # ==============================================================================
-# RESILIENT GROQ AI ENGINE
+# DEEPSEEK + GROQ AI ENGINE (DEEPSEEK FIRST -> GROQ FALLBACK + WATERMARK)
 # ==============================================================================
 _CACHED_GROQ_MODELS: list[str] = []
 _CACHED_MODELS_AT: float = 0.0
+
+
+def _extract_chat_content(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            if data.get("error"):
+                err = data["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"API Error: {msg}")
+            choices = data.get("choices") or []
+            if choices:
+                first = choices[0] or {}
+                msg = first.get("message") or {}
+                if msg.get("content"):
+                    return str(msg["content"]).strip()
+                if first.get("text"):
+                    return str(first["text"]).strip()
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+    parts: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("data:"):
+            continue
+        item = s[5:].strip()
+        if item == "[DONE]":
+            break
+        try:
+            obj = json.loads(item)
+            ch = (obj.get("choices") or [{}])[0] or {}
+            delta = ch.get("delta") or {}
+            if delta.get("content"):
+                parts.append(str(delta["content"]))
+            elif (ch.get("message") or {}).get("content"):
+                parts.append(str(ch["message"]["content"]))
+        except Exception:
+            continue
+    return "".join(parts).strip()
+
+
+def call_deepseek_direct(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 2200,
+    temperature: float = 0.2,
+) -> tuple[bool, str]:
+    if not DEEPSEEK_API_KEY:
+        return False, "DEPLOY_API_KEY / DEEPSEEK_API_KEY env mein set nahi hai."
+
+    try:
+        r = requests.post(
+            DEEPSEEK_API_URL,
+            headers={
+                "authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": DEEPSEEK_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "top_p": 0.9,
+                "stream": False,
+                "max_tokens": max_tokens,
+            },
+            timeout=35,
+        )
+        if not r.ok:
+            return False, f"DeepSeek HTTP {r.status_code}: {r.text[:220]}"
+        content = _extract_chat_content(r.text)
+        if not content:
+            return False, "DeepSeek ne khali response diya."
+        return True, content
+    except Exception as exc:
+        return False, f"DeepSeek error: {exc}"
 
 
 def get_groq_models() -> list[str]:
@@ -438,6 +561,63 @@ def call_groq_resilient(
     return False, last_reason
 
 
+def call_ai_routed(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 2000,
+    temperature: float = 0.2,
+    provider_override: str | None = None,
+) -> tuple[bool, str, str]:
+    """
+    Returns (ok, content, watermark).
+    Mode 'auto': DeepSeek first -> Groq fallback with watermark.
+    Mode 'deepseek': DeepSeek only.
+    Mode 'groq': Groq only with watermark.
+    """
+    mode = (provider_override or get_ai_provider_mode()).strip().lower()
+    if mode not in VALID_AI_MODES:
+        mode = "auto"
+
+    if mode == "deepseek":
+        ok, res = call_deepseek_direct(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        )
+        return (
+            (True, res, f"🧠 Watermark: DeepSeek AI ({DEEPSEEK_MODEL})")
+            if ok
+            else (False, res, "")
+        )
+
+    if mode == "groq":
+        ok, res = call_groq_resilient(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        )
+        return (
+            (True, res, "⚡ Watermark: Generated via Groq AI")
+            if ok
+            else (False, res, "")
+        )
+
+    # Default 'auto': DeepSeek first, fallback to Groq with watermark
+    ds_ok, ds_res = call_deepseek_direct(
+        system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+    )
+    if ds_ok:
+        return True, ds_res, f"🧠 Watermark: DeepSeek AI ({DEEPSEEK_MODEL})"
+
+    gq_ok, gq_res = call_groq_resilient(
+        system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+    )
+    if gq_ok:
+        return (
+            True,
+            gq_res,
+            f"⚡ Watermark: Generated via Groq AI (DeepSeek fallback: {ds_res[:90]})",
+        )
+
+    return False, f"DeepSeek fail ({ds_res}) | Groq fail ({gq_res})", ""
+
+
 # ==============================================================================
 # 3RD BOT LIVE EDITOR + AI COMMAND ENGINE
 # ==============================================================================
@@ -451,13 +631,12 @@ def _clean_and_normalize_python(raw: str) -> str:
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
 
-    # Repair mangled double-underscore main guard if present
     cleaned = cleaned.replace('if name == "main":', 'if __name__ == "__main__":')
     cleaned = cleaned.replace("if name == 'main':", "if __name__ == '__main__':")
     return cleaned
 
 
-def apply_code_to_third_bot(raw_code: str) -> tuple[bool, str]:
+def apply_code_to_third_bot(raw_code: str, watermark: str = "") -> tuple[bool, str]:
     code = _clean_and_normalize_python(raw_code)
     if not code:
         return False, "Code khali hai."
@@ -477,13 +656,16 @@ def apply_code_to_third_bot(raw_code: str) -> tuple[bool, str]:
     with open(THIRD_BOT_FILE, "w", encoding="utf-8") as f:
         f.write(code + "\n")
 
+    wm_line = f"\n{watermark}" if watermark else ""
     return (
         True,
-        f"third_bot.py live update ho gaya ({len(code.splitlines())} lines). Runner 2s mein reload karega!",
+        f"third_bot.py live update ho gaya ({len(code.splitlines())} lines). Runner 2s mein reload karega!{wm_line}",
     )
 
 
-def ai_edit_third_bot_code(instruction: str) -> tuple[bool, str]:
+def ai_edit_third_bot_code(
+    instruction: str, provider_override: str | None = None
+) -> tuple[bool, str]:
     existing_code = ""
     if os.path.exists(THIRD_BOT_FILE):
         with open(THIRD_BOT_FILE, "r", encoding="utf-8") as f:
@@ -505,8 +687,12 @@ def ai_edit_third_bot_code(instruction: str) -> tuple[bool, str]:
 
     last_err = "AI response fail"
     for _ in range(3):
-        ok, generated = call_groq_resilient(
-            sys_prompt, prompt, max_tokens=2200, temperature=0.15
+        ok, generated, watermark = call_ai_routed(
+            sys_prompt,
+            prompt,
+            max_tokens=2200,
+            temperature=0.15,
+            provider_override=provider_override,
         )
         if not ok:
             last_err = generated
@@ -515,7 +701,7 @@ def ai_edit_third_bot_code(instruction: str) -> tuple[bool, str]:
         code = _clean_and_normalize_python(generated)
         try:
             ast.parse(code)
-            return apply_code_to_third_bot(code)
+            return apply_code_to_third_bot(code, watermark=watermark)
         except SyntaxError as exc:
             last_err = f"Line {exc.lineno}: {exc.msg}"
             prompt = (
@@ -531,8 +717,8 @@ async def ai_send_direct_notification(bot, instruction: str) -> tuple[bool, str]
     target_chat_id = ADMIN_TG_ID
     msg_text = instruction.strip()
 
-    ok, parsed = await asyncio.to_thread(
-        call_groq_resilient,
+    ok, parsed, _ = await asyncio.to_thread(
+        call_ai_routed,
         "Extract notification target chat_id (default null) and clean notification message text from the user instruction. "
         "Return STRICT JSON only: {\"chat_id\": null_or_int, \"message\": \"...\"}.",
         instruction,
@@ -847,7 +1033,7 @@ def advance_story_choice(user_id: int, choice_letter: str) -> str:
             "Make it crazy fantasy, martial art cultivation, Murim login, demonic emperor style in Hinglish. "
             "opt_a must start with 'A: ' and opt_b must start with 'B: '."
         )
-        ok, ai_raw = call_groq_resilient(
+        ok, ai_raw, watermark = call_ai_routed(
             "Tum Kavana-style interactive crazy fantasy & Murim cultivation story writer ho. Sirf valid JSON do.",
             ai_prompt,
             max_tokens=380,
@@ -860,6 +1046,7 @@ def advance_story_choice(user_id: int, choice_letter: str) -> str:
         next_realm = str(row["realm"])
         qi_delta = 25 if ch == "A" else 30
         hp_delta = 0
+        note_wm = watermark
 
         if ok:
             try:
@@ -889,6 +1076,7 @@ def advance_story_choice(user_id: int, choice_letter: str) -> str:
             hp_delta = int(fb["hp_delta"])
             if next_chap >= 3:
                 next_realm = "Demonic Core / Murim Sovereign"
+            note_wm = "Fallback Branch"
 
         if not next_a.upper().startswith("A:"):
             next_a = f"A: {next_a}"
@@ -929,17 +1117,29 @@ def advance_story_choice(user_id: int, choice_letter: str) -> str:
 
     ACTIVE_STORY_ID[user_id] = int(updated_row["id"])
     return _format_story_card(
-        updated_row, f"Choice {ch} applied (Qi {qi_delta:+d} | HP {hp_delta:+d})"
+        updated_row,
+        f"Choice {ch} applied (Qi {qi_delta:+d} | HP {hp_delta:+d}) • {note_wm}",
     )
 
 
 # ==============================================================================
-# FOCUSED KEYBOARDS (STORY + SYNC + ADMIN ONLY)
+# FOCUSED KEYBOARDS (STORY + SYNC + AI PROVIDER + ADMIN)
 # ==============================================================================
+def _ai_mode_label(mode: str) -> str:
+    labels = {
+        "auto": "🤖 AI: Auto (DeepSeek → Groq)",
+        "deepseek": "🧠 AI: DeepSeek Only",
+        "groq": "⚡ AI: Groq Only",
+    }
+    return labels.get(mode, labels["auto"])
+
+
 def main_menu_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
     cfg = get_custom_config()
+    mode_btn = _ai_mode_label(cfg.get("ai_provider_mode", "auto"))
     rows: list[list[KeyboardButton]] = [
         [KeyboardButton(cfg["btn_story"]), KeyboardButton(cfg["btn_sync"])],
+        [KeyboardButton(mode_btn)],
     ]
     if is_admin(user_id):
         rows.append([KeyboardButton(cfg["btn_admin"])])
@@ -961,12 +1161,15 @@ def story_hub_keyboard() -> ReplyKeyboardMarkup:
 
 
 def admin_panel_keyboard() -> ReplyKeyboardMarkup:
+    cfg = get_custom_config()
+    mode_btn = _ai_mode_label(cfg.get("ai_provider_mode", "auto"))
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton("🤖 AI Edit 3rd Bot"), KeyboardButton("📥 Manual Code 3rd Bot")],
             [KeyboardButton("📄 View 3rd Bot"), KeyboardButton("⏪ Rollback 3rd Bot")],
-            [KeyboardButton("🔔 AI Notify"), KeyboardButton("🔄 Force Sync Now")],
-            [KeyboardButton("⚡ 1st Bot ON/OFF"), KeyboardButton("🛠 1st Bot Maint")],
+            [KeyboardButton(mode_btn), KeyboardButton("🔔 AI Notify")],
+            [KeyboardButton("🔄 Force Sync Now"), KeyboardButton("⚡ 1st Bot ON/OFF")],
+            [KeyboardButton("🛠 1st Bot Maint")],
             [KeyboardButton("⬅ Back"), KeyboardButton("🏠 Main Menu")],
         ],
         resize_keyboard=True,
@@ -1028,6 +1231,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = (
         f"{frame_box(sc(cfg['bot_title']), cfg['welcome_banner'])}\n"
         f"  ❖ Role         : <b>{esc_html(role_badge)}</b>\n"
+        f"  ❖ AI Mode      : <b>{esc_html(_ai_mode_label(cfg.get('ai_provider_mode', 'auto')))}</b>\n"
         f"  ❖ Sync Version : <code>v{meta.get('sync_version', 1)}</code> | Stories: <b>{meta.get('story_saves_count', 0)}</b>\n"
         f"  ❖ Last Sync    : <code>{esc_html(meta.get('last_sync_ist', 'N/A'))}</code>"
     )
@@ -1107,6 +1311,16 @@ async def handle_text(
         await pop_state(chat_id, user_id, context.bot)
         return
 
+    if text.startswith("🤖 AI:") or text.startswith("🧠 AI:") or text.startswith("⚡ AI:"):
+        new_mode = await asyncio.to_thread(cycle_ai_provider_mode)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"✅ Active AI Mode: <b>{esc_html(_ai_mode_label(new_mode))}</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard_for_state(chat_id, user_id),
+        )
+        return
+
     # Pending input handling
     pending = AWAITING_INPUT.get(chat_id)
     if pending:
@@ -1132,9 +1346,10 @@ async def handle_text(
             return
 
         if pending == "ai_edit_third":
+            mode_now = get_ai_provider_mode()
             await context.bot.send_message(
                 chat_id=chat_id,
-                text="🤖 AI `third_bot.py` ko edit aur syntax-check kar raha hai...",
+                text=f"🤖 AI ({mode_now}) `third_bot.py` ko edit aur syntax-check kar raha hai...",
                 reply_markup=admin_panel_keyboard(),
             )
             ok, res_msg = await asyncio.to_thread(ai_edit_third_bot_code, text)
@@ -1268,7 +1483,7 @@ async def handle_text(
             push_state(chat_id, "admin")
             await context.bot.send_message(
                 chat_id=chat_id,
-                text=f"{frame_box(sc('ADMIN & 3RD BOT CONTROLLER'), 'AI Edit • Manual Code • Rollback • Notify')}",
+                text=f"{frame_box(sc('ADMIN & 3RD BOT CONTROLLER'), 'DeepSeek First • Groq Fallback • Watermark')}",
                 parse_mode=ParseMode.HTML,
                 reply_markup=admin_panel_keyboard(),
             )
@@ -1278,7 +1493,7 @@ async def handle_text(
             AWAITING_INPUT[chat_id] = "ai_edit_third"
             await context.bot.send_message(
                 chat_id=chat_id,
-                text="🤖 Bataiye `third_bot.py` mein kya change/feature chahiye (e.g. 'sab button hata do' ya 'notification command add karo'):",
+                text=f"🤖 Bataiye `third_bot.py` mein kya change/feature chahiye (Current mode: {get_ai_provider_mode()}):",
                 reply_markup=admin_panel_keyboard(),
             )
             return
@@ -1353,7 +1568,7 @@ async def handle_text(
             )
             return
 
-    # Natural-language AI Router for Admin (e.g. "3rd bot se sab button hata do", "notification bhejo", etc.)
+    # Natural-language AI Router for Admin
     if is_admin(user_id):
         if any(
             k in low
