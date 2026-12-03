@@ -72,6 +72,14 @@ DEFAULT_CLIENT_NAME: str = (
 )
 DB_PATH: str = os.getenv("BOT_DB_PATH", "baagijaat_telemetry.db").strip()
 
+# Bot Controlling / Host / Key / Secret Config
+COMPANION_HOST: str = (os.getenv("COMPANION_HOST", "127.0.0.1").strip() or "127.0.0.1")
+COMPANION_PORT: str = (os.getenv("COMPANION_PORT", "8088").strip() or "8088")
+COMPANION_SECRET: str = (
+    os.getenv("COMPANION_SECRET", "companion_secret_key").strip()
+    or "companion_secret_key"
+)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 THIRD_BOT_FILE = os.path.join(BASE_DIR, "third_bot.py")
 BACKUP_DIR = os.path.join(BASE_DIR, "bot_backups")
@@ -114,6 +122,11 @@ DEFAULT_CUSTOM_CONFIG: dict[str, str] = {
     "bot1_maint_mode": "0",
     "bot1_bot_enabled": "1",
     "bot1_maint_msg": "System maintenance chal raha hai. Kripya thodi der baad try karein.",
+    "bot3_enabled": "1",
+    "bot3_maint_mode": "0",
+    "companion_host": COMPANION_HOST,
+    "companion_port": COMPANION_PORT,
+    "companion_secret": COMPANION_SECRET,
 }
 
 
@@ -241,6 +254,7 @@ def get_custom_config() -> dict[str, str]:
 
 
 def push_customization_to_db(key: str, val: str) -> None:
+    global COMPANION_HOST, COMPANION_PORT, COMPANION_SECRET
     clean_val = str(val).strip()
     stamp = now_ist_str()
     conn = get_db_conn()
@@ -260,6 +274,11 @@ def push_customization_to_db(key: str, val: str) -> None:
             "bot1_bot_enabled": "bot_enabled",
             "bot1_maint_msg": "maint_msg",
             "bot_title": "companion_title",
+            "bot3_enabled": "bot3_enabled",
+            "bot3_maint_mode": "bot3_maint_mode",
+            "companion_host": "companion_host",
+            "companion_port": "companion_port",
+            "companion_secret": "companion_secret",
         }
         bot1_key = mirror_map.get(key)
         if bot1_key:
@@ -270,6 +289,63 @@ def push_customization_to_db(key: str, val: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+    if key == "companion_host" and clean_val:
+        COMPANION_HOST = clean_val
+        os.environ["COMPANION_HOST"] = clean_val
+    elif key == "companion_port" and clean_val:
+        COMPANION_PORT = clean_val
+        os.environ["COMPANION_PORT"] = clean_val
+    elif key == "companion_secret" and clean_val:
+        COMPANION_SECRET = clean_val
+        os.environ["COMPANION_SECRET"] = clean_val
+
+
+def format_host_key_secret_panel() -> str:
+    cfg = get_custom_config()
+    host_val = cfg.get("companion_host") or COMPANION_HOST
+    port_val = cfg.get("companion_port") or COMPANION_PORT
+    secret_val = cfg.get("companion_secret") or COMPANION_SECRET
+
+    lines = [
+        frame_box(sc("HOST / KEY / SECRET DETAILS"), "Full Runtime & Control Credentials"),
+        f"  ❖ <b>Companion Host</b> : <code>{esc_html(host_val)}</code>",
+        f"  ❖ <b>Companion Port</b> : <code>{esc_html(port_val)}</code>",
+        f"  ❖ <b>Companion Secret</b>: <code>{esc_html(secret_val)}</code>",
+        f"  ❖ <b>Admin TG ID</b>      : <code>{esc_html(ADMIN_TG_ID)}</code>",
+        f"  ❖ <b>SQLite DB Path</b>   : <code>{esc_html(DB_PATH)}</code>",
+        "────────────────────────────",
+        f"  ❖ <b>2nd Bot Token</b>    : <code>{esc_html(COMPANION_BOT_TOKEN or 'NOT_SET')}</code>",
+        f"  ❖ <b>1st Bot Token</b>    : <code>{esc_html(MAIN_BOT_TOKEN or 'NOT_SET')}</code>",
+        f"  ❖ <b>3rd Bot Token</b>    : <code>{esc_html(THIRD_BOT_TOKEN or 'NOT_SET')}</code>",
+        "────────────────────────────",
+        f"  ❖ <b>DeepSeek URL</b>     : <code>{esc_html(DEEPSEEK_API_URL)}</code>",
+        f"  ❖ <b>DeepSeek Model</b>   : <code>{esc_html(DEEPSEEK_MODEL)}</code>",
+        f"  ❖ <b>DeepSeek Key</b>     : <code>{esc_html(DEEPSEEK_API_KEY or 'NOT_SET')}</code>",
+        f"  ❖ <b>Groq Chat URL</b>    : <code>{esc_html(GROQ_CHAT_URL)}</code>",
+        f"  ❖ <b>Groq API Key</b>     : <code>{esc_html(GROQ_API_KEY or 'NOT_SET')}</code>",
+    ]
+    return "\n".join(lines)
+
+
+def format_bot_control_panel() -> str:
+    cfg = get_custom_config()
+    b1_on = "ON (Enabled)" if cfg.get("bot1_bot_enabled") == "1" else "OFF (Disabled)"
+    b1_m = "ON" if cfg.get("bot1_maint_mode") == "1" else "OFF"
+    b3_on = "ON (Enabled)" if cfg.get("bot3_enabled") == "1" else "OFF (Disabled)"
+    b3_m = "ON" if cfg.get("bot3_maint_mode") == "1" else "OFF"
+
+    return (
+        f"{frame_box(sc('BOT CONTROLLING SETTINGS'), '1st / 2nd / 3rd Bot Live Controls')}\n"
+        f"  ❖ <b>1st Bot Status</b>   : <b>{esc_html(b1_on)}</b> | Maint: <b>{esc_html(b1_m)}</b>\n"
+        f"  ❖ <b>3rd Bot Status</b>   : <b>{esc_html(b3_on)}</b> | Maint: <b>{esc_html(b3_m)}</b>\n"
+        f"  ❖ <b>AI Mode</b>          : <code>{esc_html(cfg.get('ai_provider_mode', 'auto').upper())}</code>\n"
+        f"  ❖ <b>Refresh Interval</b> : <code>{esc_html(cfg.get('bot1_refresh_sec', '60'))}s</code>\n"
+        f"  ❖ <b>Notif Style</b>      : <code>{esc_html(cfg.get('bot1_notif_style', 'detailed'))}</code>\n"
+        f"  ❖ <b>Theme</b>            : <code>{esc_html(cfg.get('bot1_theme', 'obsidian'))}</code>\n"
+        f"  ❖ <b>Maint Msg</b>        : <i>{esc_html(cfg.get('bot1_maint_msg', ''))}</i>\n"
+        f"  ❖ <b>Host / Secret</b>    : <code>{esc_html(cfg.get('companion_host', COMPANION_HOST))}:{esc_html(cfg.get('companion_port', COMPANION_PORT))}</code> | <code>{esc_html(cfg.get('companion_secret', COMPANION_SECRET))}</code>"
+    )
 
 
 def get_ai_provider_mode() -> str:
@@ -568,12 +644,6 @@ def call_ai_routed(
     temperature: float = 0.2,
     provider_override: str | None = None,
 ) -> tuple[bool, str, str]:
-    """
-    Returns (ok, content, watermark).
-    Mode 'auto': DeepSeek first -> Groq fallback with watermark.
-    Mode 'deepseek': DeepSeek only.
-    Mode 'groq': Groq only with watermark.
-    """
     mode = (provider_override or get_ai_provider_mode()).strip().lower()
     if mode not in VALID_AI_MODES:
         mode = "auto"
@@ -598,7 +668,6 @@ def call_ai_routed(
             else (False, res, "")
         )
 
-    # Default 'auto': DeepSeek first, fallback to Groq with watermark
     ds_ok, ds_res = call_deepseek_direct(
         system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
     )
@@ -713,7 +782,6 @@ def ai_edit_third_bot_code(
 
 
 async def ai_send_direct_notification(bot, instruction: str) -> tuple[bool, str]:
-    """Allows AI to parse and send an immediate Telegram notification to target chat/admin."""
     target_chat_id = ADMIN_TG_ID
     msg_text = instruction.strip()
 
@@ -1123,7 +1191,7 @@ def advance_story_choice(user_id: int, choice_letter: str) -> str:
 
 
 # ==============================================================================
-# FOCUSED KEYBOARDS (STORY + SYNC + AI PROVIDER + ADMIN)
+# FOCUSED KEYBOARDS (STORY + SYNC + AI PROVIDER + ADMIN + HOST/KEY/SECRET)
 # ==============================================================================
 def _ai_mode_label(mode: str) -> str:
     labels = {
@@ -1142,7 +1210,7 @@ def main_menu_keyboard(user_id: int | None) -> ReplyKeyboardMarkup:
         [KeyboardButton(mode_btn)],
     ]
     if is_admin(user_id):
-        rows.append([KeyboardButton(cfg["btn_admin"])])
+        rows.append([KeyboardButton(cfg["btn_admin"]), KeyboardButton("🔑 Host / Key / Secret")])
     rows.append([KeyboardButton("🏠 Main Menu")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
@@ -1165,12 +1233,33 @@ def admin_panel_keyboard() -> ReplyKeyboardMarkup:
     mode_btn = _ai_mode_label(cfg.get("ai_provider_mode", "auto"))
     return ReplyKeyboardMarkup(
         [
+            [KeyboardButton("🔑 Host / Key / Secret"), KeyboardButton("🎛 Bot Controls")],
             [KeyboardButton("🤖 AI Edit 3rd Bot"), KeyboardButton("📥 Manual Code 3rd Bot")],
             [KeyboardButton("📄 View 3rd Bot"), KeyboardButton("⏪ Rollback 3rd Bot")],
             [KeyboardButton(mode_btn), KeyboardButton("🔔 AI Notify")],
             [KeyboardButton("🔄 Force Sync Now"), KeyboardButton("⚡ 1st Bot ON/OFF")],
             [KeyboardButton("🛠 1st Bot Maint")],
             [KeyboardButton("⬅ Back"), KeyboardButton("🏠 Main Menu")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def bot_controls_keyboard() -> ReplyKeyboardMarkup:
+    cfg = get_custom_config()
+    b1_txt = "⚡ 1st Bot: ON" if cfg.get("bot1_bot_enabled") == "1" else "⚡ 1st Bot: OFF"
+    b1_m_txt = "🛠 1st Maint: ON" if cfg.get("bot1_maint_mode") == "1" else "🛠 1st Maint: OFF"
+    b3_txt = "🤖 3rd Bot: ON" if cfg.get("bot3_enabled") == "1" else "🤖 3rd Bot: OFF"
+    b3_m_txt = "🔧 3rd Maint: ON" if cfg.get("bot3_maint_mode") == "1" else "🔧 3rd Maint: OFF"
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(b1_txt), KeyboardButton(b1_m_txt)],
+            [KeyboardButton(b3_txt), KeyboardButton(b3_m_txt)],
+            [KeyboardButton("⏱ Refresh Sec"), KeyboardButton("🎨 Theme / Style")],
+            [KeyboardButton("📝 Maint Msg"), KeyboardButton("🔐 Set Host/Secret")],
+            [KeyboardButton("🔑 Host / Key / Secret"), KeyboardButton("⬅ Back")],
+            [KeyboardButton("🏠 Main Menu")],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -1185,6 +1274,8 @@ def keyboard_for_state(
         return story_hub_keyboard()
     if state == "admin" and is_admin(user_id):
         return admin_panel_keyboard()
+    if state == "bot_controls" and is_admin(user_id):
+        return bot_controls_keyboard()
     return main_menu_keyboard(user_id)
 
 
@@ -1223,7 +1314,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cfg = get_custom_config()
     meta = await asyncio.to_thread(sync_bots_db)
     role_badge = (
-        "ADMIN (Story + Sync + 3rd Bot AI/Manual Controller)"
+        "ADMIN (Story + Sync + Controls + Host/Key/Secret + 3rd Bot)"
         if is_admin(user_id)
         else "USER (Story + Sync)"
     )
@@ -1342,6 +1433,68 @@ async def handle_text(
                 text="⛔ Yeh action sirf <b>Admin</b> ke liye allowed hai.",
                 parse_mode=ParseMode.HTML,
                 reply_markup=main_menu_keyboard(user_id),
+            )
+            return
+
+        if pending == "set_refresh_sec":
+            if text.isdigit() and int(text) >= 5:
+                push_customization_to_db("bot1_refresh_sec", text)
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"✅ Refresh Interval set to <code>{esc_html(text)}s</code>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=bot_controls_keyboard(),
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="❌ Valid seconds (5 ya usse zyada) likhein.",
+                    reply_markup=bot_controls_keyboard(),
+                )
+            return
+
+        if pending == "set_theme_style":
+            parts = [p.strip() for p in text.split("|", 1)]
+            theme_val = parts[0] or "obsidian"
+            style_val = parts[1] if len(parts) > 1 and parts[1] else cfg.get("bot1_notif_style", "detailed")
+            push_customization_to_db("bot1_theme", theme_val)
+            push_customization_to_db("bot1_notif_style", style_val)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"✅ Theme: <code>{esc_html(theme_val)}</code> | Style: <code>{esc_html(style_val)}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if pending == "set_maint_msg":
+            push_customization_to_db("bot1_maint_msg", text)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"✅ Maintenance message updated:\n<i>{esc_html(text)}</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if pending == "set_host_secret":
+            # Format: host | port | secret (any subset separated by |)
+            parts = [p.strip() for p in text.split("|")]
+            updated_items: list[str] = []
+            if len(parts) >= 1 and parts[0]:
+                push_customization_to_db("companion_host", parts[0])
+                updated_items.append(f"Host={parts[0]}")
+            if len(parts) >= 2 and parts[1]:
+                push_customization_to_db("companion_port", parts[1])
+                updated_items.append(f"Port={parts[1]}")
+            if len(parts) >= 3 and parts[2]:
+                push_customization_to_db("companion_secret", parts[2])
+                updated_items.append("Secret=UPDATED")
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=f"✅ Updated: <code>{esc_html(', '.join(updated_items) or 'No changes')}</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
             )
             return
 
@@ -1468,6 +1621,126 @@ async def handle_text(
             reply_markup=keyboard_for_state(chat_id, user_id),
         )
         return
+
+    # Host / Key / Secret Button (Admin only)
+    if text == "🔑 Host / Key / Secret":
+        if not is_admin(user_id):
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⛔ Yeh button sirf Admin ke liye hai.",
+                reply_markup=main_menu_keyboard(user_id),
+            )
+            return
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=format_host_key_secret_panel(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard_for_state(chat_id, user_id),
+        )
+        return
+
+    # Bot Controlling Settings Menu (Admin only)
+    if text == "🎛 Bot Controls" or MENU_STATE.get(chat_id) == "bot_controls":
+        if not is_admin(user_id):
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⛔ Bot Controls sirf Admin ke liye hai.",
+                reply_markup=main_menu_keyboard(user_id),
+            )
+            return
+
+        if text == "🎛 Bot Controls":
+            push_state(chat_id, "bot_controls")
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_bot_control_panel(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text.startswith("⚡ 1st Bot:"):
+            nxt = "0" if cfg.get("bot1_bot_enabled") == "1" else "1"
+            push_customization_to_db("bot1_bot_enabled", nxt)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_bot_control_panel(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text.startswith("🛠 1st Maint:"):
+            nxt = "0" if cfg.get("bot1_maint_mode") == "1" else "1"
+            push_customization_to_db("bot1_maint_mode", nxt)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_bot_control_panel(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text.startswith("🤖 3rd Bot:"):
+            nxt = "0" if cfg.get("bot3_enabled") == "1" else "1"
+            push_customization_to_db("bot3_enabled", nxt)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_bot_control_panel(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text.startswith("🔧 3rd Maint:"):
+            nxt = "0" if cfg.get("bot3_maint_mode") == "1" else "1"
+            push_customization_to_db("bot3_maint_mode", nxt)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=format_bot_control_panel(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text == "⏱ Refresh Sec":
+            AWAITING_INPUT[chat_id] = "set_refresh_sec"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⏱ Naya refresh interval (seconds mein, e.g. <code>60</code>) bhejein:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text == "🎨 Theme / Style":
+            AWAITING_INPUT[chat_id] = "set_theme_style"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="🎨 Format: <code>theme | notif_style</code> (e.g. <code>obsidian | detailed</code>):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text == "📝 Maint Msg":
+            AWAITING_INPUT[chat_id] = "set_maint_msg"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="📝 Naya maintenance message likhein:",
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
+
+        if text == "🔐 Set Host/Secret":
+            AWAITING_INPUT[chat_id] = "set_host_secret"
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="🔐 Format: <code>host | port | secret</code> (e.g. <code>127.0.0.1 | 8088 | my_secret</code>):",
+                parse_mode=ParseMode.HTML,
+                reply_markup=bot_controls_keyboard(),
+            )
+            return
 
     # Admin Panel buttons
     if text == cfg["btn_admin"] or MENU_STATE.get(chat_id) == "admin":
