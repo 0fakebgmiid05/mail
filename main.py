@@ -3,16 +3,17 @@ import asyncio
 import copy
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from aiohttp import web
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 import requests
@@ -37,8 +38,14 @@ logger = logging.getLogger("main_envirofront_bot")
 # ==============================================================================
 # CONFIGURATION (.env DRIVEN)
 # ==============================================================================
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-DEFAULT_ALERT_CHAT_ID = os.getenv("TELEGRAM_ALERT_CHAT_ID", "").strip()
+BOT_TOKEN = (
+    os.getenv("BOT_TOKEN", "").strip()
+    or os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+)
+DEFAULT_ALERT_CHAT_ID = (
+    os.getenv("TELEGRAM_ALERT_CHAT_ID", "").strip()
+    or os.getenv("ADMIN_TG_ID", "").strip()
+)
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "123456").strip()
 
 # Companion Bot Bridge Config (from .env)
@@ -47,7 +54,9 @@ COMPANION_HOST = os.getenv("COMPANION_HOST", "127.0.0.1").strip()
 COMPANION_PORT = int(os.getenv("COMPANION_PORT", "8088"))
 
 # EnviroFRONT Portal Config (Optional live scraping)
-M2M_BASE_URL = os.getenv("M2M_BASE_URL", "https://envirofront.m2mlogger.com").strip().rstrip("/")
+M2M_BASE_URL = (
+    os.getenv("M2M_BASE_URL", "https://envirofront.m2mlogger.com").strip().rstrip("/")
+)
 M2M_LOGIN_URL = os.getenv("M2M_LOGIN_URL", f"{M2M_BASE_URL}/Account/Login").strip()
 M2M_USERNAME = os.getenv("M2M_USERNAME", "").strip()
 M2M_PASSWORD = os.getenv("M2M_PASSWORD", "").strip()
@@ -56,22 +65,29 @@ M2M_PROXY = os.getenv("M2M_PROXY", "").strip()
 
 # Dual AI Config (DeepSeek + Groq fallback)
 AI_MODE = os.getenv("AI_MODE", "auto").strip().lower()  # "auto", "deepseek", "groq"
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
-DEEPSEEK_BASE_URL = os.getenv(
-    "DEEPSEEK_BASE_URL", "https://portal.deploy.com/v1/chat/completions"
-).strip()
-DEEPSEEK_MODEL = os.getenv(
-    "DEEPSEEK_MODEL", "deepseek-ai/deepseek-v4.1-flash-1017"
-).strip()
+DEEPSEEK_API_KEY = (
+    os.getenv("DEPLOY_API_KEY", "").strip()
+    or os.getenv("DEEPSEEK_API_KEY", "").strip()
+)
+DEEPSEEK_BASE_URL = (
+    os.getenv("DEPLOY_API_URL", "").strip()
+    or os.getenv("DEEPSEEK_BASE_URL", "https://portal.deploy.com/v1/chat/completions").strip()
+)
+DEEPSEEK_MODEL = (
+    os.getenv("DEPLOY_MODEL", "").strip()
+    or os.getenv("DEEPSEEK_MODEL", "deepseek-ai/deepseek-v4.1-flash-1017").strip()
+)
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_BASE_URL = os.getenv(
     "GROQ_BASE_URL", "https://api.groq.com/openai/v1/chat/completions"
 ).strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "mixtral-8x7b-32768").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 
 # Monitoring & File Paths
-DISCONNECT_ALERT_THRESHOLD = timedelta(hours=int(os.getenv("DISCONNECT_ALERT_HOURS", "2")))
+DISCONNECT_ALERT_THRESHOLD = timedelta(
+    hours=int(os.getenv("DISCONNECT_ALERT_HOURS", "2"))
+)
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 STATE_FILE = os.getenv("STATE_FILE", "main_bot_state.json").strip()
 BACKUP_DIR = os.getenv("BACKUP_DIR", "bot_backups").strip()
@@ -201,7 +217,9 @@ def is_admin(user_id: Optional[int]) -> bool:
 
 
 def grant_admin(user_id: int, hours: int = 12) -> None:
-    STATE.setdefault("authenticated_admins", {})[str(user_id)] = time.time() + (hours * 3600)
+    STATE.setdefault("authenticated_admins", {})[str(user_id)] = time.time() + (
+        hours * 3600
+    )
     save_state(STATE)
 
 
@@ -244,7 +262,7 @@ class DualAIEngine:
 
     def _call_groq(self, prompt: str, system_prompt: str) -> Tuple[bool, str]:
         if not GROQ_API_KEY:
-            return False, "GROQ_API_KEY not configured"
+            return False, "GROQ_API_KEY missing hai."
         headers = {
             "Authorization": f"Bearer {GROQ_API_KEY}",
             "Content-Type": "application/json",
@@ -386,7 +404,6 @@ def format_tank_alert(
 def format_api_report_alert(report: Dict[str, Any]) -> Optional[str]:
     site = report.get("site", "")
     unit_type = report.get("unit_type", "")
-    # Bottling sites do not have API reports; only Distillery sites do
     if classify_site_type(site, unit_type) == "BOTTLING":
         logger.info("Skipping API report for Bottling site: %s", site)
         return None
@@ -493,6 +510,10 @@ SCRAPER = EnviroFrontScraper()
 # ==============================================================================
 # CORE TELEMETRY & BACKGROUND MONITOR
 # ==============================================================================
+_MAIN_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_TG_APP: Optional[Application] = None
+
+
 async def broadcast_html(app: Application, html_text: str) -> None:
     targets = set(STATE.get("alert_chat_ids") or [])
     if DEFAULT_ALERT_CHAT_ID:
@@ -509,7 +530,9 @@ async def broadcast_html(app: Application, html_text: str) -> None:
             logger.error("Alert send failed to %s: %s", chat_id, exc)
 
 
-async def process_telemetry_batch(app: Application, payload: Dict[str, Any]) -> Dict[str, Any]:
+async def process_telemetry_batch(
+    app: Application, payload: Dict[str, Any]
+) -> Dict[str, Any]:
     if STATE.get("maintenance_mode"):
         return {
             "ok": True,
@@ -552,7 +575,9 @@ async def process_telemetry_batch(app: Application, payload: Dict[str, Any]) -> 
         elif status == "DISCONNECTED":
             anchor = parsed_ts or now
             elapsed = now - anchor
-            if elapsed >= DISCONNECT_ALERT_THRESHOLD and serial not in STATE.get("disconnect_notified", {}):
+            if elapsed >= DISCONNECT_ALERT_THRESHOLD and serial not in STATE.get(
+                "disconnect_notified", {}
+            ):
                 msg = format_device_alert(
                     STATE["devices"][serial],
                     "DISCONNECTED",
@@ -587,7 +612,9 @@ async def process_telemetry_batch(app: Application, payload: Dict[str, Any]) -> 
             alerts_sent += 1
 
     for rep in payload.get("api_reports", []):
-        dedup_key = f"{rep.get('request_id','')}|{rep.get('process','')}|{rep.get('timestamp','')}"
+        dedup_key = (
+            f"{rep.get('request_id','')}|{rep.get('process','')}|{rep.get('timestamp','')}"
+        )
         if dedup_key in STATE["api_reports_seen"]:
             continue
         STATE["api_reports_seen"].append(dedup_key)
@@ -639,10 +666,14 @@ async def background_monitor_loop(app: Application) -> None:
                     if dev.get("status") == "DISCONNECTED":
                         parsed = parse_m2m_timestamp(dev.get("timestamp", ""))
                         elapsed = now - (parsed or now)
-                        if elapsed >= DISCONNECT_ALERT_THRESHOLD and serial not in STATE.get("disconnect_notified", {}):
+                        if elapsed >= DISCONNECT_ALERT_THRESHOLD and serial not in STATE.get(
+                            "disconnect_notified", {}
+                        ):
                             msg = format_device_alert(dev, "DISCONNECTED", elapsed)
                             await broadcast_html(app, msg)
-                            STATE.setdefault("disconnect_notified", {})[serial] = now.isoformat()
+                            STATE.setdefault("disconnect_notified", {})[serial] = (
+                                now.isoformat()
+                            )
                             changed = True
                 if changed:
                     save_state(STATE)
@@ -652,99 +683,146 @@ async def background_monitor_loop(app: Application) -> None:
 
 
 # ==============================================================================
-# COMPANION BOT HTTP BRIDGE
+# COMPANION BOT HTTP BRIDGE (STDLIB ThreadingHTTPServer — NO aiohttp NEEDED)
 # ==============================================================================
-def verify_companion_token(request: web.Request) -> bool:
-    token = request.headers.get("X-Companion-Token", "").strip()
-    return bool(COMPANION_SECRET) and hmac.compare_digest(token, COMPANION_SECRET)
+def _run_coro_sync(coro: Any) -> Any:
+    if _MAIN_LOOP is None or _MAIN_LOOP.is_closed():
+        return asyncio.run(coro)
+    fut = asyncio.run_coroutine_threadsafe(coro, _MAIN_LOOP)
+    return fut.result(timeout=30)
 
 
-def create_companion_app(tg_app: Application) -> web.Application:
-    web_app = web.Application()
+def execute_companion_command(cmd: str, args: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    clean_cmd = cmd.strip().lower()
+    STATE.setdefault("companion_history", []).append(
+        {"ts": datetime.now().isoformat(), "command": clean_cmd, "args": args}
+    )
+    STATE["companion_history"] = STATE["companion_history"][-100:]
 
-    async def handle_command(request: web.Request) -> web.Response:
-        if not verify_companion_token(request):
-            return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+    if clean_cmd == "maintenance_on":
+        STATE["maintenance_mode"] = True
+        save_state(STATE)
+        if _TG_APP is not None:
+            _run_coro_sync(
+                broadcast_html(_TG_APP, f"🛠️ <b>Companion:</b> {BADGE_MAP['MAINT_ON']}")
+            )
+        return 200, {"ok": True, "maintenance_mode": True}
+
+    if clean_cmd == "maintenance_off":
+        STATE["maintenance_mode"] = False
+        save_state(STATE)
+        if _TG_APP is not None:
+            _run_coro_sync(
+                broadcast_html(_TG_APP, f"✅ <b>Companion:</b> {BADGE_MAP['MAINT_OFF']}")
+            )
+        return 200, {"ok": True, "maintenance_mode": False}
+
+    if clean_cmd == "status":
+        return 200, {
+            "ok": True,
+            "maintenance_mode": STATE.get("maintenance_mode", False),
+            "ai_mode": STATE.get("ai_mode", "auto"),
+            "devices_count": len(STATE.get("devices", {})),
+            "tanks_count": len(STATE.get("tanks", {})),
+            "last_poll_at": STATE.get("last_poll_at"),
+        }
+
+    if clean_cmd == "ingest_telemetry":
+        if _TG_APP is None:
+            return 503, {"ok": False, "error": "Bot application not ready"}
+        res = _run_coro_sync(process_telemetry_batch(_TG_APP, args))
+        return 200, res
+
+    if clean_cmd == "ai_ask":
+        prompt = str(args.get("prompt", "")).strip()
+        if not prompt:
+            return 400, {"ok": False, "error": "Missing prompt"}
+        reply = AI_ENGINE.ask(prompt, preferred_mode=args.get("ai_mode"))
+        return 200, {"ok": True, "reply": reply}
+
+    if clean_cmd == "set_ai_mode":
+        mode = str(args.get("mode", "auto")).strip().lower()
+        if mode not in {"auto", "deepseek", "groq"}:
+            return 400, {"ok": False, "error": "Invalid AI mode"}
+        STATE["ai_mode"] = mode
+        save_state(STATE)
+        return 200, {"ok": True, "ai_mode": mode}
+
+    if clean_cmd == "patch_code":
+        code = str(args.get("code", ""))
+        note = str(args.get("note", "companion_patch"))
+        ok, detail = apply_safe_patch(code, note)
+        return 200, {"ok": ok, "detail": detail}
+
+    if clean_cmd == "backup":
+        path = create_timestamped_backup("companion")
+        return 200, {"ok": True, "backup": path}
+
+    if clean_cmd == "rollback":
+        fname = str(args.get("filename", "")).strip()
+        ok, detail = rollback_to_backup(fname)
+        return 200, {"ok": ok, "detail": detail}
+
+    if clean_cmd == "send_alert":
+        text = str(args.get("text", "")).strip()
+        if not text:
+            return 400, {"ok": False, "error": "Missing text"}
+        if _TG_APP is not None:
+            _run_coro_sync(broadcast_html(_TG_APP, text))
+        return 200, {"ok": True, "sent": True}
+
+    return 400, {"ok": False, "error": f"Unknown command: {clean_cmd}"}
+
+
+class CompanionHTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        logger.debug("CompanionHTTP: " + format, *args)
+
+    def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self) -> None:
+        if self.path.rstrip("/") != "/companion/command":
+            self._send_json(404, {"ok": False, "error": "Not found"})
+            return
+
+        token = self.headers.get("X-Companion-Token", "").strip()
+        if not COMPANION_SECRET or not hmac.compare_digest(token, COMPANION_SECRET):
+            self._send_json(401, {"ok": False, "error": "Unauthorized"})
+            return
+
+        length = int(self.headers.get("Content-Length", "0") or "0")
         try:
-            body = await request.json()
+            body_raw = self.rfile.read(length).decode("utf-8")
+            body = json.loads(body_raw or "{}")
         except Exception:
-            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+            self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+            return
 
-        cmd = str(body.get("command", "")).strip().lower()
+        cmd = str(body.get("command", "")).strip()
         args = body.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
 
-        STATE.setdefault("companion_history", []).append(
-            {"ts": datetime.now().isoformat(), "command": cmd, "args": args}
-        )
-        STATE["companion_history"] = STATE["companion_history"][-100:]
+        code, resp_payload = execute_companion_command(cmd, args)
+        self._send_json(code, resp_payload)
 
-        if cmd == "maintenance_on":
-            STATE["maintenance_mode"] = True
-            save_state(STATE)
-            await broadcast_html(tg_app, f"🛠️ <b>Companion:</b> {BADGE_MAP['MAINT_ON']}")
-            return web.json_response({"ok": True, "maintenance_mode": True})
 
-        if cmd == "maintenance_off":
-            STATE["maintenance_mode"] = False
-            save_state(STATE)
-            await broadcast_html(tg_app, f"✅ <b>Companion:</b> {BADGE_MAP['MAINT_OFF']}")
-            return web.json_response({"ok": True, "maintenance_mode": False})
-
-        if cmd == "status":
-            return web.json_response({
-                "ok": True,
-                "maintenance_mode": STATE.get("maintenance_mode", False),
-                "ai_mode": STATE.get("ai_mode", "auto"),
-                "devices_count": len(STATE.get("devices", {})),
-                "tanks_count": len(STATE.get("tanks", {})),
-                "last_poll_at": STATE.get("last_poll_at"),
-            })
-
-        if cmd == "ingest_telemetry":
-            result = await process_telemetry_batch(tg_app, args)
-            return web.json_response(result)
-
-        if cmd == "ai_ask":
-            prompt = str(args.get("prompt", "")).strip()
-            if not prompt:
-                return web.json_response({"ok": False, "error": "Missing prompt"}, status=400)
-            reply = await asyncio.to_thread(AI_ENGINE.ask, prompt, preferred_mode=args.get("ai_mode"))
-            return web.json_response({"ok": True, "reply": reply})
-
-        if cmd == "set_ai_mode":
-            mode = str(args.get("mode", "auto")).strip().lower()
-            if mode not in {"auto", "deepseek", "groq"}:
-                return web.json_response({"ok": False, "error": "Invalid AI mode"}, status=400)
-            STATE["ai_mode"] = mode
-            save_state(STATE)
-            return web.json_response({"ok": True, "ai_mode": mode})
-
-        if cmd == "patch_code":
-            code = str(args.get("code", ""))
-            note = str(args.get("note", "companion_patch"))
-            ok, detail = apply_safe_patch(code, note)
-            return web.json_response({"ok": ok, "detail": detail})
-
-        if cmd == "backup":
-            path = create_timestamped_backup("companion")
-            return web.json_response({"ok": True, "backup": path})
-
-        if cmd == "rollback":
-            fname = str(args.get("filename", "")).strip()
-            ok, detail = rollback_to_backup(fname)
-            return web.json_response({"ok": ok, "detail": detail})
-
-        if cmd == "send_alert":
-            text = str(args.get("text", "")).strip()
-            if not text:
-                return web.json_response({"ok": False, "error": "Missing text"}, status=400)
-            await broadcast_html(tg_app, text)
-            return web.json_response({"ok": True, "sent": True})
-
-        return web.json_response({"ok": False, "error": f"Unknown command: {cmd}"}, status=400)
-
-    web_app.router.add_post("/companion/command", handle_command)
-    return web_app
+def start_companion_http_server() -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((COMPANION_HOST, COMPANION_PORT), CompanionHTTPHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info(
+        "Companion HTTP bridge listening on http://%s:%s",
+        COMPANION_HOST,
+        COMPANION_PORT,
+    )
+    return server
 
 
 # ==============================================================================
@@ -901,7 +979,11 @@ async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_patch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await _denied(update):
         return
-    raw_code = update.message.text.partition(" ")[2] if update.message and update.message.text else ""
+    raw_code = (
+        update.message.text.partition(" ")[2]
+        if update.message and update.message.text
+        else ""
+    )
     if not raw_code.strip():
         await update.message.reply_text("Usage: /patch <python_snippet>")
         return
@@ -945,7 +1027,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"• <b>Disconnect Threshold:</b> <code>{int(DISCONNECT_ALERT_THRESHOLD.total_seconds() // 3600)} hrs</code>\n"
         f"• <b>Last Poll:</b> <code>{STATE.get('last_poll_at') or 'Never'}</code>"
     )
-    await update.message.reply_html(text, reply_markup=build_keyboard(update.effective_user.id))
+    await update.message.reply_html(
+        text, reply_markup=build_keyboard(update.effective_user.id)
+    )
 
 
 async def cmd_companion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -971,19 +1055,12 @@ async def cmd_companion(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.message.reply_text(f"Invalid JSON args: {exc}")
             return
 
-    url = f"http://{COMPANION_HOST}:{COMPANION_PORT}/companion/command"
-    headers = {"X-Companion-Token": COMPANION_SECRET}
-    try:
-        resp = await asyncio.to_thread(
-            requests.post,
-            url,
-            headers=headers,
-            json={"command": cmd, "args": args_dict},
-            timeout=25,
-        )
-        await update.message.reply_text(f"Companion ({resp.status_code}):\n{resp.text[:3500]}")
-    except Exception as exc:
-        await update.message.reply_text(f"Companion error: {exc}")
+    code, resp_payload = await asyncio.to_thread(
+        execute_companion_command, cmd, args_dict
+    )
+    await update.message.reply_text(
+        f"Companion ({code}):\n{json.dumps(resp_payload, ensure_ascii=False)[:3500]}"
+    )
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1053,10 +1130,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # MAIN ENTRYPOINT
 # ==============================================================================
 async def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set.")
+    global _MAIN_LOOP, _TG_APP
 
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN (ya TELEGRAM_BOT_TOKEN) is not set.")
+
+    _MAIN_LOOP = asyncio.get_running_loop()
     tg_app = Application.builder().token(BOT_TOKEN).build()
+    _TG_APP = tg_app
 
     tg_app.add_handler(CommandHandler("start", cmd_start))
     tg_app.add_handler(CommandHandler("login", cmd_login))
@@ -1072,12 +1153,7 @@ async def main() -> None:
     tg_app.add_handler(CallbackQueryHandler(handle_callback))
     tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    companion_web = create_companion_app(tg_app)
-    runner = web.AppRunner(companion_web)
-    await runner.setup()
-    site = web.TCPSite(runner, COMPANION_HOST, COMPANION_PORT)
-    await site.start()
-    logger.info("Companion bridge listening on http://%s:%s", COMPANION_HOST, COMPANION_PORT)
+    http_server = start_companion_http_server()
 
     await tg_app.initialize()
     await tg_app.start()
@@ -1092,7 +1168,8 @@ async def main() -> None:
         await tg_app.updater.stop()
         await tg_app.stop()
         await tg_app.shutdown()
-        await runner.cleanup()
+        http_server.shutdown()
+        http_server.server_close()
 
 
 if __name__ == "__main__":
