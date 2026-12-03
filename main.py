@@ -1,14 +1,11 @@
 import ast
 import asyncio
-import copy
 import csv
-import hashlib
 import hmac
 import io
 import json
 import logging
 import os
-import random
 import re
 import shutil
 import sqlite3
@@ -50,7 +47,10 @@ DEEPSEEK_API_KEY: str = (
 )
 DEEPSEEK_BASE_URL: str = (
     os.getenv("DEPLOY_API_URL", "").strip()
-    or os.getenv("DEEPSEEK_BASE_URL", "https://api-sf1-cdn.deploy.com/api/v1/chat/completions").strip()
+    or os.getenv(
+        "DEEPSEEK_BASE_URL",
+        "https://api-sf1-cdn.deploy.com/api/v1/chat/completions",
+    ).strip()
 )
 DEEPSEEK_MODEL: str = (
     os.getenv("DEPLOY_MODEL", "").strip()
@@ -67,7 +67,7 @@ DB_PATH: str = os.getenv("BOT_DB_PATH", "baagijaat_telemetry.db").strip()
 BACKUP_DIR: str = os.getenv("BOT_BACKUP_DIR", "backups").strip() or "backups"
 SCRIPT_PATH: str = os.path.abspath(__file__)
 
-# EnviroFRONT / M2M Logger Endpoints
+# EnviroFRONT / M2M Logger Endpoints (DASHBOARD, DTA, TAGSTREAM, EXCISE)
 BASE_URL: str = (
     os.getenv("ENVIRO_BASE_URL", "https://envirofront.m2mlogger.com")
     .strip()
@@ -91,6 +91,16 @@ SITE_NAME_WS_BASE: str = (
 DASHBOARD_WS_URL: str = (
     os.getenv(
         "ENVIRO_DASHBOARD_WS_URL", f"{BASE_URL}/Services/EF/WS/Sites/Dashboard"
+    )
+    .strip()
+)
+DTA_WS_URL: str = (
+    os.getenv("ENVIRO_DTA_WS_URL", f"{BASE_URL}/Services/EF/WS/Sites/DTA")
+    .strip()
+)
+TAGSTREAM_WS_URL: str = (
+    os.getenv(
+        "ENVIRO_TAGSTREAM_WS_URL", f"{BASE_URL}/Services/EF/WS/Sites/TagStream"
     )
     .strip()
 )
@@ -135,7 +145,7 @@ LAST_ERROR_LOG: dict[str, Any] = {}
 PENDING_AI_PATCH: dict[str, Any] = {}
 PATCH_HISTORY: list[dict[str, Any]] = []
 
-# Session, Navigation, Watchlist, Games & Cache State
+# Session, Navigation, Watchlist & Cache State
 USER_SESSIONS: dict[int, dict[str, Any]] = {}
 ADMIN_UNLOCKED_CHATS: set[int] = set()
 LAST_SNAPSHOT: dict[int, dict[str, Any]] = {}
@@ -146,9 +156,7 @@ MENU_STATE: dict[int, str] = {}
 AWAITING_INPUT: dict[int, dict[str, Any]] = {}
 SENT_STAGE_ALERTS: set[str] = set()
 DIGEST_QUEUE: dict[int, list[str]] = {}
-AI_CHAT_MODE: set[int] = set()
 WATCHLIST_SITES: dict[int, list[str]] = {}
-GAME_SESSIONS: dict[int, dict[str, Any]] = {}
 
 DASHBOARD_CACHE: dict[str, dict[str, Any]] = {}
 SITE_NAME_CACHE: dict[str, str] = {}
@@ -165,12 +173,26 @@ def today_ist_report_date() -> str:
     return datetime.now(IST).strftime("%d-%b-%Y")
 
 
+def is_admin_user(user_id: int | None) -> bool:
+    return user_id is not None and int(user_id) == int(ADMIN_TG_ID)
+
+
 def is_admin(user_id: int | None, chat_id: int | None = None) -> bool:
-    if user_id is None or int(user_id) != int(ADMIN_TG_ID):
+    if not is_admin_user(user_id):
         return False
     if chat_id is not None and chat_id in ADMIN_UNLOCKED_CHATS:
         return True
     return len(ADMIN_UNLOCKED_CHATS) == 0
+
+
+def is_m2m_blocked(
+    user_id: int | None = None, chat_id: int | None = None
+) -> tuple[bool, str]:
+    if not BOT_ENABLED:
+        return True, "Bot OFF hai (M2M features band hain)."
+    if MAINTENANCE_MODE:
+        return True, MAINTENANCE_MSG
+    return False, ""
 
 
 def require_auth(chat_id: int) -> dict[str, Any] | None:
@@ -721,283 +743,34 @@ def format_premium_device_block(
 
 
 # ==============================================================================
-# GUEST LOUNGE MINI-GAMES
+# CONTEXT-AWARE DYNAMIC REPLY KEYBOARDS (NO GAMES, SETTINGS & AI SUITE READY)
 # ==============================================================================
-def start_ttt_game(chat_id: int) -> str:
-    board = [" "] * 9
-    GAME_SESSIONS[chat_id] = {
-        "game": "ttt",
-        "board": board,
-        "moves": 0,
-    }
-    return render_ttt_board(
-        board, "Aap 'X' hain, Bot 'O' hai. 1 se 9 tak cell number bhejein:"
-    )
-
-
-def _check_ttt_winner(board: list[str]) -> str | None:
-    wins = [
-        (0, 1, 2),
-        (3, 4, 5),
-        (6, 7, 8),
-        (0, 3, 6),
-        (1, 4, 7),
-        (2, 5, 8),
-        (0, 4, 8),
-        (2, 4, 6),
-    ]
-    for a, b, c in wins:
-        if board[a] != " " and board[a] == board[b] == board[c]:
-            return board[a]
-    if " " not in board:
-        return "DRAW"
-    return None
-
-
-def render_ttt_board(board: list[str], status_line: str) -> str:
-    def cell_disp(idx: int) -> str:
-        val = board[idx]
-        if val == "X":
-            return "✕"
-        if val == "O":
-            return "◯"
-        return str(idx + 1)
-
-    grid = (
-        f"<code>  {cell_disp(0)} │ {cell_disp(1)} │ {cell_disp(2)}  </code>\n"
-        f"<code> ───┼───┼─── </code>\n"
-        f"<code>  {cell_disp(3)} │ {cell_disp(4)} │ {cell_disp(5)}  </code>\n"
-        f"<code> ───┼───┼─── </code>\n"
-        f"<code>  {cell_disp(6)} │ {cell_disp(7)} │ {cell_disp(8)}  </code>"
-    )
-    return (
-        f"{themed_box(sc('TIC-TAC-TOE LOUNGE'))}\n"
-        f"{get_theme()['bar']}\n"
-        f"{grid}\n\n"
-        f"  ▸ {esc(status_line)}"
-    )
-
-
-def play_ttt_turn(chat_id: int, cell_num: int) -> tuple[str, bool]:
-    st = GAME_SESSIONS.get(chat_id)
-    if not st or st.get("game") != "ttt":
-        return start_ttt_game(chat_id), False
-
-    board: list[str] = st["board"]
-    idx = cell_num - 1
-    if idx < 0 or idx > 8 or board[idx] != " ":
-        return render_ttt_board(board, "Khali cell (1–9) chuniye."), False
-
-    board[idx] = "X"
-    win = _check_ttt_winner(board)
-    if win == "X":
-        GAME_SESSIONS.pop(chat_id, None)
-        return render_ttt_board(board, "Badhai! Aap jeet gaye!"), True
-    if win == "DRAW":
-        GAME_SESSIONS.pop(chat_id, None)
-        return render_ttt_board(board, "Match Draw hua!"), True
-
-    empty_cells = [i for i, v in enumerate(board) if v == " "]
-    bot_move = None
-    for mark in ("O", "X"):
-        for c in empty_cells:
-            board[c] = mark
-            if _check_ttt_winner(board) == mark:
-                bot_move = c
-            board[c] = " "
-            if bot_move is not None:
-                break
-        if bot_move is not None:
-            break
-    if bot_move is None:
-        bot_move = 4 if 4 in empty_cells else random.choice(empty_cells)
-
-    board[bot_move] = "O"
-    win2 = _check_ttt_winner(board)
-    if win2 == "O":
-        GAME_SESSIONS.pop(chat_id, None)
-        return render_ttt_board(board, "Bot ne is baar baazi maar li!"), True
-    if win2 == "DRAW":
-        GAME_SESSIONS.pop(chat_id, None)
-        return render_ttt_board(board, "Match Draw hua!"), True
-
-    return (
-        render_ttt_board(
-            board, f"Bot ne cell {bot_move + 1} khela. Ab aapki baari (1–9):"
-        ),
-        False,
-    )
-
-
-def start_guess_game(chat_id: int) -> str:
-    secret = random.randint(1, 100)
-    GAME_SESSIONS[chat_id] = {
-        "game": "guess",
-        "secret": secret,
-        "tries": 0,
-        "low": 1,
-        "high": 100,
-    }
-    return (
-        f"{themed_box(sc('NUMBER GUESS (1–100)'))}\n"
-        f"{get_theme()['bar']}\n"
-        "  ▸ Maine 1 se 100 ke beech ek number socha hai.\n"
-        "  ▸ Apna guess number bhejein (e.g. <code>50</code>):"
-    )
-
-
-def play_guess_turn(chat_id: int, guess_num: int) -> tuple[str, bool]:
-    st = GAME_SESSIONS.get(chat_id)
-    if not st or st.get("game") != "guess":
-        return start_guess_game(chat_id), False
-
-    st["tries"] += 1
-    secret = int(st["secret"])
-    tries = int(st["tries"])
-
-    if guess_num == secret:
-        GAME_SESSIONS.pop(chat_id, None)
-        return (
-            f"{themed_box(sc('NUMBER FOUND!'))}\n"
-            f"  ▸ Sahi number <b>{secret}</b> aapne <b>{tries}</b> tries mein guess kar liya!"
-        ), True
-
-    if guess_num < secret:
-        st["low"] = max(int(st["low"]), guess_num + 1)
-        hint = f"Thoda <b>BADA</b> number try karein (Range: <code>{st['low']}–{st['high']}</code>)"
-    else:
-        st["high"] = min(int(st["high"]), guess_num - 1)
-        hint = f"Thoda <b>CHHOTA</b> number try karein (Range: <code>{st['low']}–{st['high']}</code>)"
-
-    return f"  ▸ Try #{tries} (<code>{guess_num}</code>): {hint}", False
-
-
-def start_rps_game(chat_id: int) -> str:
-    GAME_SESSIONS[chat_id] = {
-        "game": "rps",
-        "user_score": 0,
-        "bot_score": 0,
-        "round": 0,
-        "max_rounds": 5,
-    }
-    return (
-        f"{themed_box(sc('ROCK • PAPER • SCISSORS'))}\n"
-        f"{get_theme()['bar']}\n"
-        "  ▸ Best of 5 rounds! Niche <code>Rock</code>, <code>Paper</code>, ya <code>Scissors</code> dabayein:"
-    )
-
-
-def play_rps_turn(chat_id: int, choice_raw: str) -> tuple[str, bool]:
-    st = GAME_SESSIONS.get(chat_id)
-    if not st or st.get("game") != "rps":
-        return start_rps_game(chat_id), False
-
-    c_low = choice_raw.lower()
-    if "rock" in c_low:
-        u_choice = "Rock"
-    elif "paper" in c_low:
-        u_choice = "Paper"
-    elif "scissor" in c_low:
-        u_choice = "Scissors"
-    else:
-        return "  ▸ <code>Rock</code>, <code>Paper</code>, ya <code>Scissors</code> chuniye.", False
-
-    b_choice = random.choice(["Rock", "Paper", "Scissors"])
-    st["round"] += 1
-    beats = {"Rock": "Scissors", "Paper": "Rock", "Scissors": "Paper"}
-
-    if u_choice == b_choice:
-        outcome = "Round Draw!"
-    elif beats[u_choice] == b_choice:
-        st["user_score"] += 1
-        outcome = "Aap yeh round jeete!"
-    else:
-        st["bot_score"] += 1
-        outcome = "Bot yeh round jeeta!"
-
-    done = (
-        st["round"] >= st["max_rounds"]
-        or st["user_score"] == 3
-        or st["bot_score"] == 3
-    )
-    score_line = f"Score — Aap: <b>{st['user_score']}</b> | Bot: <b>{st['bot_score']}</b> (Round {st['round']}/{st['max_rounds']})"
-
-    if done:
-        GAME_SESSIONS.pop(chat_id, None)
-        if st["user_score"] > st["bot_score"]:
-            final_res = "Final Result: Aap match jeet gaye!"
-        elif st["bot_score"] > st["user_score"]:
-            final_res = "Final Result: Bot match jeet gaya!"
-        else:
-            final_res = "Final Result: Match Tie raha!"
-        return (
-            f"  ▸ Aap: <b>{u_choice}</b> vs Bot: <b>{b_choice}</b> → {outcome}\n"
-            f"  ▸ {score_line}\n"
-            f"  ▸ <b>{esc(final_res)}</b>"
-        ), True
-
-    return (
-        f"  ▸ Aap: <b>{u_choice}</b> vs Bot: <b>{b_choice}</b> → {outcome}\n"
-        f"  ▸ {score_line}"
-    ), False
-
-
-# ==============================================================================
-# CONTEXT-AWARE DYNAMIC REPLY KEYBOARDS (M2M LOGIN + SEPARATE ADMIN LOGIN BUTTON)
-# ==============================================================================
-def guest_reply_keyboard() -> ReplyKeyboardMarkup:
+def admin_only_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
-            [KeyboardButton("🔐 M2M Login"), KeyboardButton("🛡 Admin Login")],
-            [KeyboardButton("📖 Manual"), KeyboardButton("🎮 Games Lounge")],
+            [KeyboardButton("🛡 Admin Panel"), KeyboardButton("⚙ Settings")],
+            [KeyboardButton("🤖 AI Suite"), KeyboardButton("📖 Manual")],
         ],
         resize_keyboard=True,
         is_persistent=True,
     )
 
 
-def guest_keyboard_for_chat(chat_id: int) -> ReplyKeyboardMarkup:
-    g = GAME_SESSIONS.get(chat_id)
-    if g and g.get("game") == "rps":
-        return ReplyKeyboardMarkup(
-            [
-                [
-                    KeyboardButton("Rock"),
-                    KeyboardButton("Paper"),
-                    KeyboardButton("Scissors"),
-                ],
-                [KeyboardButton("⬅ Back"), KeyboardButton("🏠 Main Menu")],
-            ],
-            resize_keyboard=True,
-            is_persistent=True,
-        )
-    if g and g.get("game") == "ttt":
-        return ReplyKeyboardMarkup(
-            [
-                [KeyboardButton("1"), KeyboardButton("2"), KeyboardButton("3")],
-                [KeyboardButton("4"), KeyboardButton("5"), KeyboardButton("6")],
-                [KeyboardButton("7"), KeyboardButton("8"), KeyboardButton("9")],
-                [KeyboardButton("⬅ Back"), KeyboardButton("🏠 Main Menu")],
-            ],
-            resize_keyboard=True,
-            is_persistent=True,
-        )
-    return guest_reply_keyboard()
-
-
-def games_lounge_keyboard() -> ReplyKeyboardMarkup:
+def guest_reply_keyboard(
+    user_id: int | None = None, chat_id: int | None = None
+) -> ReplyKeyboardMarkup:
+    if BOT_ENABLED and not MAINTENANCE_MODE:
+        rows: list[list[KeyboardButton]] = [
+            [KeyboardButton("🔐 M2M Login"), KeyboardButton("🛡 Admin Login")],
+            [KeyboardButton("🤖 AI Suite"), KeyboardButton("📖 Manual")],
+        ]
+        return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    if is_admin_user(user_id):
+        return admin_only_keyboard()
     return ReplyKeyboardMarkup(
         [
-            [
-                KeyboardButton("🎲 Tic-Tac-Toe"),
-                KeyboardButton("🔢 Number Guess"),
-            ],
-            [
-                KeyboardButton("✂ Rock Paper Scissors"),
-                KeyboardButton("🔐 M2M Login"),
-            ],
-            [KeyboardButton("🛡 Admin Login"), KeyboardButton("⬅ Back")],
-            [KeyboardButton("🏠 Main Menu")],
+            [KeyboardButton("🛡 Admin Login"), KeyboardButton("🤖 AI Suite")],
+            [KeyboardButton("📖 Manual")],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -1012,8 +785,9 @@ def main_reply_keyboard(
         [KeyboardButton("🌐 Site Dashboard"), KeyboardButton("📡 API Report")],
         [KeyboardButton("📐 Instruments"), KeyboardButton("⏳ Aging")],
         [KeyboardButton("⭐ Watchlist"), KeyboardButton("📋 Shift Summary")],
-        [KeyboardButton("🤖 AI Suite"), KeyboardButton("📖 Manual")],
-        [KeyboardButton("⚙ Ops & Export"), KeyboardButton("🚪 Logout")],
+        [KeyboardButton("🤖 AI Suite"), KeyboardButton("⚙ Settings")],
+        [KeyboardButton("⚙ Ops & Export"), KeyboardButton("📖 Manual")],
+        [KeyboardButton("🚪 Logout")],
     ]
     if is_admin(user_id, chat_id):
         rows.append([KeyboardButton("🛡 Admin Panel")])
@@ -1110,15 +884,28 @@ def ops_sub_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+def settings_sub_keyboard(
+    user_id: int | None = None, chat_id: int | None = None
+) -> ReplyKeyboardMarkup:
+    rows: list[list[KeyboardButton]] = [
+        [KeyboardButton("🎨 Themes"), KeyboardButton("🔔 Notif & Demo")],
+        [KeyboardButton("🤖 AI Provider"), KeyboardButton("🩺 Health")],
+        [KeyboardButton("⬅ Back"), KeyboardButton("🏠 Main Menu")],
+    ]
+    if is_admin(user_id, chat_id):
+        rows.insert(2, [KeyboardButton("🛡 Admin Panel")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
 def admin_sub_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
+            [KeyboardButton("⚡ Bot ON/OFF"), KeyboardButton("🛠 Maintenance")],
+            [KeyboardButton("⚙ Settings"), KeyboardButton("⏱ Sync Interval")],
             [KeyboardButton("🎨 Themes"), KeyboardButton("🔔 Notif & Demo")],
-            [KeyboardButton("⏱ Sync Interval"), KeyboardButton("🛠 Maintenance")],
-            [KeyboardButton("⚡ Bot ON/OFF"), KeyboardButton("🧹 Clear Alerts")],
+            [KeyboardButton("🤖 AI Provider"), KeyboardButton("🧹 Clear Alerts")],
             [KeyboardButton("🤖 AI Patch & Logs"), KeyboardButton("↩ Rollback Backup")],
-            [KeyboardButton("⬅ Back"), KeyboardButton("Next ➡")],
-            [KeyboardButton("🏠 Main Menu")],
+            [KeyboardButton("⬅ Back"), KeyboardButton("🏠 Main Menu")],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -1190,10 +977,25 @@ def notif_demo_sub_keyboard() -> ReplyKeyboardMarkup:
 def current_keyboard_for_chat(
     chat_id: int, user_id: int | None = None
 ) -> ReplyKeyboardMarkup:
+    blocked, _ = is_m2m_blocked(user_id, chat_id)
+    if blocked:
+        if is_admin(user_id, chat_id):
+            st = MENU_STATE.get(chat_id, "admin_menu")
+            if st == "settings_menu":
+                return settings_sub_keyboard(user_id, chat_id)
+            if st == "theme_menu":
+                return theme_sub_keyboard()
+            if st == "notif_menu":
+                return notif_demo_sub_keyboard()
+            if st == "patch_menu":
+                return ai_patch_sub_keyboard()
+            return admin_sub_keyboard()
+        if is_admin_user(user_id):
+            return admin_only_keyboard()
+        return guest_reply_keyboard(user_id, chat_id)
+
     if not require_auth(chat_id):
-        if MENU_STATE.get(chat_id) == "games_menu":
-            return games_lounge_keyboard()
-        return guest_keyboard_for_chat(chat_id)
+        return guest_reply_keyboard(user_id, chat_id)
 
     state = MENU_STATE.get(chat_id, "main")
     if state == "dash_menu":
@@ -1204,6 +1006,8 @@ def current_keyboard_for_chat(
         return aging_sub_keyboard()
     if state == "ops_menu":
         return ops_sub_keyboard()
+    if state == "settings_menu":
+        return settings_sub_keyboard(user_id, chat_id)
     if state == "paginated_list":
         return paginated_list_keyboard(user_id, chat_id)
     if state == "admin_menu" and is_admin(user_id, chat_id):
@@ -1229,11 +1033,19 @@ def push_menu_state(chat_id: int, new_state: str) -> None:
 
 async def pop_menu_state(chat_id: int, user_id: int | None, bot) -> None:
     AWAITING_INPUT.pop(chat_id, None)
-    GAME_SESSIONS.pop(chat_id, None)
+    blocked, _ = is_m2m_blocked(user_id, chat_id)
     stack = MENU_STACK.get(chat_id) or []
     prev_state = (
         stack.pop() if stack else ("main" if require_auth(chat_id) else "guest")
     )
+    if blocked and prev_state not in (
+        "admin_menu",
+        "settings_menu",
+        "theme_menu",
+        "notif_menu",
+        "patch_menu",
+    ):
+        prev_state = "admin_menu" if is_admin(user_id, chat_id) else "guest"
     MENU_STATE[chat_id] = prev_state
 
     title_map = {
@@ -1243,12 +1055,12 @@ async def pop_menu_state(chat_id: int, user_id: int | None, bot) -> None:
         "api_menu": "EXCISE API REPORT",
         "age_menu": "AGING BUCKETS",
         "ops_menu": "OPS & EXPORT",
+        "settings_menu": "SETTINGS",
         "paginated_list": "PAGINATED VIEW",
         "admin_menu": "ADMIN AUTHORITY",
         "patch_menu": "AI PATCH & LOGS",
         "theme_menu": "UI THEMES",
         "notif_menu": "NOTIFICATIONS & DEMO",
-        "games_menu": "GAMES LOUNGE",
     }
     label = title_map.get(prev_state, "MAIN MENU")
     await safe_send_html(
@@ -1260,7 +1072,7 @@ async def pop_menu_state(chat_id: int, user_id: int | None, bot) -> None:
 
 
 # ==============================================================================
-# PORTAL LOGIN, AUTO RE-LOGIN, CIRCUIT BREAKER & REAL ENVIROFRONT API CLIENTS
+# PORTAL LOGIN, AUTO RE-LOGIN & STREAMS (DASHBOARD + DTA + TAGSTREAM + EXCISE)
 # ==============================================================================
 def _ajax_headers(referer: str) -> dict[str, str]:
     return {
@@ -2148,11 +1960,11 @@ def fetch_site_api_report(
 
 def _discover_dashboard_tags_and_page(
     session: requests.Session, site_id: str
-) -> tuple[str, str]:
+) -> tuple[list[str], str]:
     sid = str(site_id or "").strip()
     dash_page_url = f"{BASE_URL}/{UAC}/Site/{sid}/Dashboard"
     if sid in SITE_TAGS_CACHE and SITE_TAGS_CACHE[sid]:
-        return ",".join(SITE_TAGS_CACHE[sid]), dash_page_url
+        return SITE_TAGS_CACHE[sid], dash_page_url
 
     discovered_tags: list[str] = []
     seen_tags: set[str] = set()
@@ -2208,7 +2020,7 @@ def _discover_dashboard_tags_and_page(
             add_tag(t)
 
     SITE_TAGS_CACHE[sid] = discovered_tags
-    return ",".join(discovered_tags), dash_page_url
+    return discovered_tags, dash_page_url
 
 
 def _format_num(val: Any) -> str:
@@ -2222,80 +2034,225 @@ def _format_num(val: Any) -> str:
 def _classify_reading_category(tag_name: str, unit_str: str) -> str:
     t_up = (tag_name or "").upper()
     u_low = (unit_str or "").strip().lower()
-    if u_low == "mm":
+    if u_low == "mm" or (
+        t_up.startswith(("LT", "EST", "CET"))
+        and not t_up.endswith(("-BL", "-L", "-TOT"))
+    ):
         return "level_mm"
     if u_low in ("l", "ltr", "lit", "bl") or t_up.endswith(("-BL", "-L")):
         return "volume_l"
     return "instrument"
 
 
-def _parse_dashboard_stats_and_tags(
-    payload: dict[str, Any],
+def _parse_any_telemetry_payload(
+    payload: Any, source_name: str
 ) -> list[dict[str, str]]:
-    if not isinstance(payload, dict):
-        return []
-
-    unit_map: dict[str, str] = {}
-    raw_tags = payload.get("Tags") or payload.get("tags") or []
-    if isinstance(raw_tags, list):
-        for t_item in raw_tags:
-            if isinstance(t_item, (list, tuple)) and len(t_item) >= 1:
-                t_name = str(t_item[0] or "").strip()
-                t_unit = (
-                    str(t_item[1] or "").strip() if len(t_item) >= 2 else ""
-                )
-                if t_name:
-                    unit_map[t_name] = t_unit
-            elif isinstance(t_item, dict):
-                t_name = str(
-                    t_item.get("Tag") or t_item.get("Name") or ""
-                ).strip()
-                t_unit = str(t_item.get("Unit") or "").strip()
-                if t_name:
-                    unit_map[t_name] = t_unit
-
     results: list[dict[str, str]] = []
     seen: set[str] = set()
-    raw_stats = payload.get("Stats") or payload.get("stats") or []
 
-    if isinstance(raw_stats, list):
-        for s_item in raw_stats:
-            if not isinstance(s_item, (list, tuple)) or len(s_item) < 2:
-                continue
-            tag_name = str(s_item[0] or "").strip()
-            if not tag_name or tag_name.lower() == "timestamps":
-                continue
-
-            latest_val = s_item[1] if len(s_item) > 1 else None
-            avg_val = s_item[2] if len(s_item) > 2 else None
-
-            chosen = latest_val if latest_val is not None else avg_val
-            if chosen is None or str(chosen).strip() == "":
-                continue
-
-            val_str = _format_num(chosen)
-            unit_str = unit_map.get(tag_name, "")
-            if not unit_str and tag_name.upper().endswith("-BL"):
-                unit_str = "L"
-
-            extra_str = (
-                "avg" if (latest_val is None and avg_val is not None) else ""
+    def add_rec(name: str, val: Any, unit: str = "", extra: str = "") -> None:
+        t_name = str(name or "").strip()
+        if (
+            not t_name
+            or t_name.lower() in ("timestamps", "null", "undefined", "timestamp")
+            or val is None
+            or str(val).strip() == ""
+        ):
+            return
+        v_str = _format_num(val)
+        u_str = str(unit or "").strip()
+        if not u_str:
+            if t_name.upper().endswith(("-BL", "-L")):
+                u_str = "L"
+            elif t_name.upper().startswith(("LT", "EST", "CET")) and not t_name.upper().endswith(
+                "-TOT"
+            ):
+                u_str = "mm"
+        cat = _classify_reading_category(t_name, u_str)
+        dedup = f"{t_name.lower()}|{v_str}|{u_str}"
+        if dedup not in seen:
+            seen.add(dedup)
+            results.append(
+                {
+                    "name": t_name[:60],
+                    "value": v_str[:40],
+                    "unit": u_str[:16],
+                    "extra": extra,
+                    "category": cat,
+                    "source": source_name,
+                }
             )
-            cat = _classify_reading_category(tag_name, unit_str)
-            dedup = f"{tag_name.lower()}|{val_str}|{unit_str}"
-            if dedup not in seen:
-                seen.add(dedup)
-                results.append(
-                    {
-                        "name": tag_name[:60],
-                        "value": val_str[:40],
-                        "unit": unit_str[:16],
-                        "extra": extra_str,
-                        "category": cat,
-                    }
+
+    if isinstance(payload, dict):
+        unit_map: dict[str, str] = {}
+        raw_tags = payload.get("Tags") or payload.get("tags") or []
+        if isinstance(raw_tags, list):
+            for t_item in raw_tags:
+                if isinstance(t_item, (list, tuple)) and len(t_item) >= 1:
+                    tn = str(t_item[0] or "").strip()
+                    tu = str(t_item[1] or "").strip() if len(t_item) >= 2 else ""
+                    if tn:
+                        unit_map[tn] = tu
+                elif isinstance(t_item, dict):
+                    tn = str(
+                        t_item.get("Tag")
+                        or t_item.get("TagName")
+                        or t_item.get("Name")
+                        or ""
+                    ).strip()
+                    tu = str(t_item.get("Unit") or t_item.get("Uom") or "").strip()
+                    if tn:
+                        unit_map[tn] = tu
+                    if t_item.get("Value") is not None:
+                        add_rec(tn, t_item.get("Value"), tu)
+
+        raw_stats = payload.get("Stats") or payload.get("stats") or []
+        if isinstance(raw_stats, list):
+            for s_item in raw_stats:
+                if isinstance(s_item, (list, tuple)) and len(s_item) >= 2:
+                    tn = str(s_item[0] or "").strip()
+                    latest_v = s_item[1]
+                    avg_v = s_item[2] if len(s_item) > 2 else None
+                    chosen = latest_v if latest_v is not None else avg_v
+                    extra = "avg" if (latest_v is None and avg_v is not None) else ""
+                    add_rec(tn, chosen, unit_map.get(tn, ""), extra)
+                elif isinstance(s_item, dict):
+                    tn = str(
+                        s_item.get("Tag")
+                        or s_item.get("Name")
+                        or s_item.get("TagName")
+                        or ""
+                    ).strip()
+                    val = (
+                        s_item.get("Value")
+                        if s_item.get("Value") is not None
+                        else s_item.get("Latest")
+                    )
+                    add_rec(tn, val, unit_map.get(tn, ""))
+
+        for k in (
+            "Data",
+            "data",
+            "Items",
+            "items",
+            "Rows",
+            "rows",
+            "Result",
+            "result",
+            "Streams",
+            "streams",
+        ):
+            sub = payload.get(k)
+            if isinstance(sub, (list, dict)):
+                for r_item in _parse_any_telemetry_payload(sub, source_name):
+                    add_rec(
+                        r_item["name"],
+                        r_item["value"],
+                        r_item["unit"],
+                        r_item["extra"],
+                    )
+
+    elif isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                tn = str(
+                    item.get("Tag")
+                    or item.get("TagName")
+                    or item.get("Name")
+                    or item.get("Sensor")
+                    or ""
+                ).strip()
+                val = (
+                    item.get("Value")
+                    if item.get("Value") is not None
+                    else item.get("Val")
+                    if item.get("Val") is not None
+                    else item.get("LatestValue")
+                    if item.get("LatestValue") is not None
+                    else item.get("CurrentValue")
                 )
+                tu = str(item.get("Unit") or item.get("Uom") or "").strip()
+                if tn and val is not None:
+                    add_rec(tn, val, tu)
+                else:
+                    for sub_r in _parse_any_telemetry_payload(item, source_name):
+                        add_rec(
+                            sub_r["name"],
+                            sub_r["value"],
+                            sub_r["unit"],
+                            sub_r["extra"],
+                        )
 
     return results
+
+
+def _fetch_stream_endpoint(
+    session: requests.Session,
+    ws_url: str,
+    site_id: str,
+    tags_list: list[str],
+    referer: str,
+    stream_label: str,
+) -> list[dict[str, str]]:
+    collected: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def merge_rows(rows: list[dict[str, str]]) -> None:
+        for r in rows:
+            k = f"{r['name'].lower()}|{r['value']}|{r['unit']}"
+            if k not in seen_keys:
+                seen_keys.add(k)
+                collected.append(r)
+
+    for extra_params in (
+        {"uac": UAC, "siteId": site_id, "_": str(_ts_ms())},
+        {"uac": UAC, "SiteId": site_id, "_": str(_ts_ms())},
+    ):
+        try:
+            resp = session.get(
+                ws_url,
+                params=extra_params,
+                headers=_ajax_headers(referer),
+                timeout=16,
+            )
+            if resp.ok:
+                txt = (resp.text or "").strip()
+                if txt and not txt.startswith("<"):
+                    parsed = json.loads(txt)
+                    merge_rows(_parse_any_telemetry_payload(parsed, stream_label))
+                    if collected:
+                        return collected
+        except Exception:
+            pass
+
+    chunk_size = 10
+    for i in range(0, min(len(tags_list), 50), chunk_size):
+        chunk = tags_list[i : i + chunk_size]
+        if not chunk:
+            continue
+        try:
+            resp = session.get(
+                ws_url,
+                params={
+                    "uac": UAC,
+                    "siteId": site_id,
+                    "tags": ",".join(chunk),
+                    "_": str(_ts_ms()),
+                },
+                headers=_ajax_headers(referer),
+                timeout=16,
+            )
+            if not resp.ok:
+                continue
+            txt = (resp.text or "").strip()
+            if not txt or txt.startswith("<"):
+                continue
+            parsed = json.loads(txt)
+            merge_rows(_parse_any_telemetry_payload(parsed, stream_label))
+        except Exception:
+            continue
+
+    return collected
 
 
 def group_readings_by_tank(
@@ -2334,7 +2291,7 @@ def group_readings_by_tank(
             groups[base]["inst"].append(f"{raw_name}: {disp}")
 
     lines: list[str] = []
-    for base in order[:16]:
+    for base in order[:18]:
         g = groups[base]
         parts: list[str] = []
         if g["mm"]:
@@ -2368,8 +2325,8 @@ def scrape_site_dashboard_details(
             "site_code": site_code,
             "site_name_ws": "",
             "url": "",
-            "error": "Is device ke liye Site ID nahi mila.",
             "instruments": [],
+            "streams_found": [],
             "api_report": None,
         }
 
@@ -2378,55 +2335,56 @@ def scrape_site_dashboard_details(
     if cached and (time.time() - cached.get("_ts", 0)) < 45:
         return cached
 
-    tags_str, dash_page_url = _discover_dashboard_tags_and_page(session, site_id)
+    tags_list, dash_page_url = _discover_dashboard_tags_and_page(session, site_id)
     site_name_ws = (
         fetch_site_name_by_code(session, site_code, dash_page_url)
         if site_code
         else ""
     )
 
-    instruments: list[dict[str, str]] = []
-    err_msg = ""
+    merged_readings: list[dict[str, str]] = []
+    seen_r: set[str] = set()
+    streams_found: list[str] = []
 
-    try:
-        r = session.get(
-            DASHBOARD_WS_URL,
-            params={
-                "uac": UAC,
-                "siteId": site_id,
-                "tags": tags_str,
-                "_": str(_ts_ms()),
-            },
-            headers=_ajax_headers(dash_page_url),
-            timeout=22,
-        )
-        if not r.ok:
-            err_msg = f"Dashboard WS HTTP {r.status_code}"
-        else:
-            txt = (r.text or "").strip()
-            if not txt or txt.startswith("<"):
-                err_msg = "Empty or non-JSON dashboard response"
-            else:
-                payload = json.loads(txt)
-                if isinstance(payload, dict):
-                    instruments = _parse_dashboard_stats_and_tags(payload)
-                    if not instruments:
-                        err_msg = "No tag values returned"
-                else:
-                    err_msg = "Unexpected dashboard payload format"
-    except Exception as exc:
-        err_msg = f"Dashboard fetch error: {exc}"
+    def add_merged(rows: list[dict[str, str]], s_label: str) -> None:
+        added_any = False
+        for item in rows:
+            k = f"{item['name'].lower()}|{item['value']}|{item['unit']}"
+            if k not in seen_r:
+                seen_r.add(k)
+                merged_readings.append(item)
+                added_any = True
+        if added_any and s_label not in streams_found:
+            streams_found.append(s_label)
+
+    # 1. DASHBOARD stream
+    dash_rows = _fetch_stream_endpoint(
+        session, DASHBOARD_WS_URL, site_id, tags_list, dash_page_url, "DASHBOARD"
+    )
+    add_merged(dash_rows, "DASHBOARD")
+
+    # 2. DTA stream
+    dta_rows = _fetch_stream_endpoint(
+        session, DTA_WS_URL, site_id, tags_list, dash_page_url, "DTA"
+    )
+    add_merged(dta_rows, "DTA")
+
+    # 3. TAGSTREAM stream
+    ts_rows = _fetch_stream_endpoint(
+        session, TAGSTREAM_WS_URL, site_id, tags_list, dash_page_url, "TAGSTREAM"
+    )
+    add_merged(ts_rows, "TAGSTREAM")
 
     api_rep = fetch_site_api_report(session, site_id)
 
     res_obj = {
-        "ok": bool(instruments) and not err_msg,
+        "ok": bool(merged_readings),
         "site_id": site_id,
         "site_code": site_code,
         "site_name_ws": site_name_ws,
         "url": dash_page_url,
-        "error": err_msg,
-        "instruments": instruments,
+        "instruments": merged_readings,
+        "streams_found": streams_found,
         "api_report": api_rep,
         "_ts": time.time(),
     }
@@ -2451,7 +2409,7 @@ def parse_devices_page_and_ws(
         return [], f"Devices page load nahi hua: {exc}"
 
     if "account/login" in r.url.lower():
-        return [], "Session expire ho gaya hai. Kripya dobara /login karein."
+        return [], "Session expire ho gaya hai. Kripya dobara M2M Login karein."
 
     soup = BeautifulSoup(r.text, "html.parser")
     devices: list[dict[str, Any]] = []
@@ -2503,7 +2461,7 @@ def parse_devices_page_and_ws(
 
 
 # ==============================================================================
-# FLEET ANALYSIS, AGING BUCKETS & SHIFT HANDOVER INTELLIGENCE
+# FLEET ANALYSIS, AGING BUCKETS & SHIFT HANDOVER
 # ==============================================================================
 def analyze_devices(devices: list[dict[str, Any]]) -> dict[str, Any]:
     now_ist = datetime.now(IST)
@@ -2544,12 +2502,8 @@ def analyze_devices(devices: list[dict[str, Any]]) -> dict[str, Any]:
         val = item.get("offline_hours")
         return float(val) if val is not None else -1.0
 
-    b_lt_1d.sort(key=_off_sort_key, reverse=True)
-    b_lt_1w.sort(key=_off_sort_key, reverse=True)
-    b_lt_24d.sort(key=_off_sort_key, reverse=True)
-    b_lt_11m.sort(key=_off_sort_key, reverse=True)
-    b_lt_1y.sort(key=_off_sort_key, reverse=True)
-    b_gt_1y.sort(key=_off_sort_key, reverse=True)
+    for b in (b_lt_1d, b_lt_1w, b_lt_24d, b_lt_11m, b_lt_1y, b_gt_1y):
+        b.sort(key=_off_sort_key, reverse=True)
 
     return {
         "checked_at_ist": checked_at_ist,
@@ -2642,9 +2596,7 @@ def build_shift_handover_message(
                 d.get("industry", "N/A"), d.get("site", "N/A")
             )
             dur = format_duration_hm(d.get("offline_duration"))
-            lines.append(
-                f"  {idx}. <b>{lbl}</b> — <code>{esc(dur)}</code>"
-            )
+            lines.append(f"  {idx}. <b>{lbl}</b> — <code>{esc(dur)}</code>")
     else:
         lines.append("  • Koi offline site nahi hai.")
 
@@ -2661,7 +2613,7 @@ def build_shift_handover_message(
 
 
 # ==============================================================================
-# DUAL AI CLIENT (DEEPSEEK + GROQ FALLBACK), SAFE PARSER & PATCH GENERATOR
+# DUAL AI ENGINE (IF / ELSE DEEPSEEK + GROQ) — BOT & TELEMETRY Q&A
 # ==============================================================================
 def _extract_openai_like_content(raw_text: str) -> str:
     text = (raw_text or "").strip()
@@ -2695,7 +2647,7 @@ def _call_deepseek_ai(
     temperature: float = 0.25,
 ) -> tuple[bool, str]:
     if not DEEPSEEK_API_KEY:
-        return False, "DEPLOY_API_KEY / DEEPSEEK_API_KEY set nahi hai."
+        return False, "DeepSeek API key set nahi hai."
     try:
         r = requests.post(
             DEEPSEEK_BASE_URL,
@@ -2712,15 +2664,15 @@ def _call_deepseek_ai(
                 "max_tokens": max_tokens,
                 "temperature": temperature,
             },
-            timeout=30,
+            timeout=28,
         )
-        if not r.ok:
-            return False, f"DeepSeek HTTP {r.status_code}: {r.text[:160]}"
-        content = _extract_openai_like_content(r.text)
-        cleaned = sanitize_ai_loop(content)
-        if cleaned:
-            return True, cleaned
-        return False, "DeepSeek ne khali response diya."
+        if r.ok:
+            content = _extract_openai_like_content(r.text)
+            cleaned = sanitize_ai_loop(content)
+            if cleaned:
+                return True, cleaned
+            return False, "DeepSeek ne khali response diya."
+        return False, f"DeepSeek HTTP {r.status_code}"
     except Exception as exc:
         return False, str(exc)
 
@@ -2747,14 +2699,18 @@ def _list_groq_models() -> list[str]:
         )
         if r.ok:
             data = r.json()
-            ids = [
-                str(m.get("id"))
-                for m in (data.get("data") or [])
-                if isinstance(m, dict) and m.get("id")
-            ]
-            for mid in ids:
+            for m_item in data.get("data") or []:
+                mid = (
+                    str(m_item.get("id") or "")
+                    if isinstance(m_item, dict)
+                    else ""
+                )
                 if (
-                    any(k in mid.lower() for k in ("llama", "gemma", "qwen", "mixtral"))
+                    mid
+                    and any(
+                        k in mid.lower()
+                        for k in ("llama", "gemma", "qwen", "mixtral")
+                    )
                     and "whisper" not in mid.lower()
                     and "guard" not in mid.lower()
                     and mid not in ordered
@@ -2772,12 +2728,10 @@ def _call_groq_ai(
     temperature: float = 0.25,
 ) -> tuple[bool, str]:
     if not GROQ_API_KEY:
-        return False, "GROQ_API_KEY set nahi hai."
+        return False, "Groq API key set nahi hai."
 
-    models = _list_groq_models()
     last_err = "Groq AI se jawab nahi mila."
-
-    for model_id in models:
+    for model_id in _list_groq_models():
         try:
             r = requests.post(
                 GROQ_CHAT_URL,
@@ -2803,7 +2757,7 @@ def _call_groq_ai(
                 cleaned = sanitize_ai_loop(content)
                 if cleaned:
                     return True, cleaned
-                last_err = f"{model_id} ne khali ya repeated text diya."
+                last_err = f"{model_id} ne khali text diya."
             else:
                 last_err = f"{model_id} HTTP {r.status_code}"
         except Exception as exc:
@@ -2818,108 +2772,138 @@ def call_ai_engine(
     max_tokens: int = 420,
     temperature: float = 0.25,
 ) -> tuple[bool, str, str]:
-    mode = AI_PROVIDER_MODE if AI_PROVIDER_MODE in ("auto", "deepseek", "groq") else "auto"
+    mode = (
+        AI_PROVIDER_MODE
+        if AI_PROVIDER_MODE in ("auto", "deepseek", "groq")
+        else "auto"
+    )
 
     if mode == "deepseek":
-        ok, res = _call_deepseek_ai(
+        ds_ok, ds_res = _call_deepseek_ai(
             system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
         )
-        return (True, res, f"DeepSeek ({DEEPSEEK_MODEL})") if ok else (False, res, "")
-
-    if mode == "groq":
-        ok, res = _call_groq_ai(
+        if ds_ok:
+            return True, ds_res, f"DeepSeek ({DEEPSEEK_MODEL})"
+        gq_ok, gq_res = _call_groq_ai(
             system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
         )
-        return (True, res, "Groq AI") if ok else (False, res, "")
+        if gq_ok:
+            return True, gq_res, "Groq AI (Fallback)"
+        return False, f"DeepSeek: {ds_res} | Groq: {gq_res}", ""
 
-    ds_ok, ds_res = _call_deepseek_ai(
-        system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
-    )
-    if ds_ok:
-        return True, ds_res, f"DeepSeek ({DEEPSEEK_MODEL})"
+    elif mode == "groq":
+        gq_ok, gq_res = _call_groq_ai(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        )
+        if gq_ok:
+            return True, gq_res, "Groq AI"
+        ds_ok, ds_res = _call_deepseek_ai(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        )
+        if ds_ok:
+            return True, ds_res, f"DeepSeek ({DEEPSEEK_MODEL}) (Fallback)"
+        return False, f"Groq: {gq_res} | DeepSeek: {ds_res}", ""
 
-    gq_ok, gq_res = _call_groq_ai(
-        system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
-    )
-    if gq_ok:
-        return True, gq_res, "Groq AI (Fallback)"
+    else:
+        ds_ok, ds_res = _call_deepseek_ai(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        )
+        if ds_ok:
+            return True, ds_res, f"DeepSeek ({DEEPSEEK_MODEL})"
+        gq_ok, gq_res = _call_groq_ai(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        )
+        if gq_ok:
+            return True, gq_res, "Groq AI (Fallback)"
+        return False, f"DeepSeek: {ds_res} | Groq: {gq_res}", ""
 
-    return False, f"DeepSeek: {ds_res} | Groq: {gq_res}", ""
+
+def _bot_capability_context(analysis: dict[str, Any] | None) -> dict[str, Any]:
+    an = analysis or {}
+    return {
+        "bot_name": CLIENT_NAME,
+        "bot_enabled": BOT_ENABLED,
+        "maintenance_mode": MAINTENANCE_MODE,
+        "active_theme": ACTIVE_THEME,
+        "notif_style": NOTIF_STYLE,
+        "ai_mode": AI_PROVIDER_MODE,
+        "poll_interval_sec": REFRESH_INTERVAL_SEC,
+        "streams": ["DASHBOARD", "DTA", "TAGSTREAM", "EXCISE_API_REPORT"],
+        "aging_buckets": ["<1D", "<1W", "<24D", "<11M", "<1Y", ">1Y"],
+        "fleet": {
+            "checked_at_ist": an.get("checked_at_ist", "N/A"),
+            "total": an.get("total_count", 0),
+            "assigned": an.get("assigned_count", 0),
+            "online": an.get("online_count", 0),
+            "offline": an.get("offline_count", 0),
+            "stale": an.get("stale_count", 0),
+            "unassigned": an.get("unassigned_count", 0),
+            "bucket_counts": an.get("bucket_counts", {}),
+        },
+    }
 
 
 def generate_ai_brief_text(analysis: dict[str, Any]) -> str:
-    bc = analysis["bucket_counts"]
-    off_names = [
-        d.get("industry", "N/A") for d in (analysis.get("offline_list") or [])[:6]
-    ]
-    summary_payload = {
-        "client": CLIENT_NAME,
-        "checked_at_ist": analysis["checked_at_ist"],
-        "total": analysis["total_count"],
-        "online": analysis["online_count"],
-        "offline": analysis["offline_count"],
-        "stale_gt_30m": analysis["stale_count"],
-        "unassigned": analysis["unassigned_count"],
-        "aging": bc,
-        "top_offline": off_names,
-    }
+    ctx = _bot_capability_context(analysis)
     ok, resp, engine_tag = call_ai_engine(
         system_prompt=(
-            "Tum ek crisp, grounded telemetry operations advisor ho. "
-            "Hinglish mein 4-5 short bullet points do. "
-            "Kisi shabd ya vaakyansh ko dohrana mat. Sirf diye gaye data par adharit baat karo."
+            "Tum is Telemetry Bot ke AI advisor ho. "
+            "Hinglish mein 4-5 short points mein bot aur live fleet status/streams (DASHBOARD, DTA, TAGSTREAM, Excise) ke baare mein crisp info do. "
+            "Kisi line ya shabd ko dohrana mat."
         ),
-        user_prompt=f"Fleet telemetry snapshot:\n{json.dumps(summary_payload)}",
+        user_prompt=f"Bot & Fleet Context:\n{json.dumps(ctx)}",
         max_tokens=320,
         temperature=0.2,
     )
     if ok and resp:
         return f"<i>Engine: {esc(engine_tag)}</i>\n{clean_ai_text(resp)}"
 
+    bc = analysis.get("bucket_counts") or {}
     return (
-        f"• Offline sites: <b>{analysis['offline_count']}</b> / {analysis['assigned_count']} assigned "
-        f"(Top: <code>{esc(', '.join(off_names[:3]) or 'None')}</code>)\n"
-        f"• Stale (&gt;30m): <b>{analysis['stale_count']}</b> | Unassigned: <b>{analysis['unassigned_count']}</b>\n"
-        f"• Aging &gt;1Y: <b>{bc['>1Y']}</b> | &lt;11M: <b>{bc['<11M']}</b> | &lt;1D: <b>{bc['<1D']}</b>\n"
-        f"• AI note: <code>{esc(resp)}</code>"
+        f"• Bot State: <b>{'ON' if BOT_ENABLED else 'OFF'}</b> | Maint: <b>{'ON' if MAINTENANCE_MODE else 'OFF'}</b> | AI Mode: <b>{esc(AI_PROVIDER_MODE.upper())}</b>\n"
+        f"• Fleet: Total <b>{analysis.get('total_count', 0)}</b> | Online <b>{analysis.get('online_count', 0)}</b> | Offline <b>{analysis.get('offline_count', 0)}</b>\n"
+        f"• Aging: &lt;1D <b>{bc.get('<1D',0)}</b> | &lt;1W <b>{bc.get('<1W',0)}</b> | &lt;11M <b>{bc.get('<11M',0)}</b> | &gt;1Y <b>{bc.get('>1Y',0)}</b>\n"
+        f"• AI Note: <code>{esc(resp)}</code>"
     )
 
 
-def answer_ai_query(query_text: str, analysis: dict[str, Any]) -> str:
+def answer_ai_query(query_text: str, analysis: dict[str, Any] | None) -> str:
     q = (query_text or "").strip()
     m_site = re.search(r"\b(\d{7,12})\b", q)
     if m_site:
         sid = m_site.group(1)
-        cached = API_REPORT_CACHE.get(f"{sid}:{today_ist_report_date()}") or {}
-        if cached:
-            return (
-                f"Site <code>{esc(sid)}</code> ({esc(cached.get('report_date',''))}): "
-                f"Total <b>{cached.get('total', 0)}</b> | I: <b>{cached.get('initial_count', 0)}</b> | "
-                f"F: <b>{cached.get('final_count', 0)}</b> | Pending F: <b>{cached.get('pending_final_count', 0)}</b> | "
-                f"Success: <b>{cached.get('success', 0)}</b> | Failed: <b>{cached.get('failed', 0)}</b>"
+        cached_api = API_REPORT_CACHE.get(f"{sid}:{today_ist_report_date()}") or {}
+        cached_dash = DASHBOARD_CACHE.get(f"dash:{sid}") or {}
+        parts_info: list[str] = []
+        if cached_dash.get("instruments"):
+            inst_preview = ", ".join(
+                f"{x['name']}={x['value']} {x['unit']}".strip()
+                for x in cached_dash["instruments"][:6]
             )
+            parts_info.append(f"Tags: <code>{esc(inst_preview)}</code>")
+        if cached_api:
+            parts_info.append(
+                f"Excise ({esc(cached_api.get('report_date',''))}): Total <b>{cached_api.get('total', 0)}</b> | "
+                f"I: <b>{cached_api.get('initial_count', 0)}</b> | F: <b>{cached_api.get('final_count', 0)}</b> | "
+                f"Pending F: <b>{cached_api.get('pending_final_count', 0)}</b>"
+            )
+        if parts_info:
+            return f"Site <code>{esc(sid)}</code>:\n" + "\n".join(parts_info)
 
-    ctx = {
-        "checked_at_ist": analysis.get("checked_at_ist", ""),
-        "total": analysis.get("total_count", 0),
-        "online": analysis.get("online_count", 0),
-        "offline": analysis.get("offline_count", 0),
-        "stale": analysis.get("stale_count", 0),
-        "unassigned": analysis.get("unassigned_count", 0),
-        "aging": analysis.get("bucket_counts", {}),
-    }
+    ctx = _bot_capability_context(analysis)
     ok, resp, engine_tag = call_ai_engine(
         system_prompt=(
-            "Tum ek helpful telemetry assistant ho. Hinglish mein seedha, saaf aur bina repetition ke jawab do. "
-            "Diye gaye fleet context ke bahar galat data mat banao."
+            "Tum is Telemetry Bot ke AI assistant ho. User is bot ke features, settings, DASHBOARD/DTA/TAGSTREAM/Excise streams, "
+            "aging buckets, aur fleet data ke baare mein sawaal poochh sakta hai. "
+            "Hinglish mein seedha, saaf aur bina repetition ke jawab do."
         ),
-        user_prompt=f"Context: {json.dumps(ctx)}\nQuestion: {q}",
-        max_tokens=320,
+        user_prompt=f"Bot & Telemetry Context:\n{json.dumps(ctx)}\nUser Question: {q}",
+        max_tokens=340,
         temperature=0.25,
     )
     if ok and resp:
         return f"<i>Engine: {esc(engine_tag)}</i>\n{clean_ai_text(resp)}"
-    return f"AI query response available nahi: <code>{esc(resp)}</code>"
+    return f"AI response available nahi: <code>{esc(resp)}</code>"
 
 
 def prepare_ai_error_patch() -> tuple[bool, str]:
@@ -2934,9 +2918,8 @@ def prepare_ai_error_patch() -> tuple[bool, str]:
     }
     ok, ai_out, _ = call_ai_engine(
         system_prompt=(
-            "Tum Python telemetry bot ke liye safe patch advisor ho. "
-            "JSON output do with keys: summary, target_snippet, replacement_snippet. "
-            "Sirf chhota, safe bugfix suggest karo; bina zaroorat bada rewrite mat karo."
+            "Tum Python telemetry bot ke safe patch advisor ho. "
+            "JSON output do with keys: summary, target_snippet, replacement_snippet."
         ),
         user_prompt=f"Error details:\n{json.dumps(err_info)}",
         max_tokens=450,
@@ -2965,7 +2948,6 @@ def prepare_ai_error_patch() -> tuple[bool, str]:
         "summary": summary,
         "target_snippet": old_snip,
         "replacement_snippet": new_snip,
-        "raw_ai": ai_out[:700],
     }
     return True, summary
 
@@ -2988,17 +2970,14 @@ def apply_pending_ai_patch() -> tuple[bool, str]:
         PENDING_AI_PATCH = {}
         return (
             True,
-            f"Backup bana ({os.path.basename(backup_file)}). Patch advisory-only tha, koi file overwrite nahi hui.",
+            f"Backup bana ({os.path.basename(backup_file)}). Patch advisory-only tha.",
         )
 
     try:
         with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
             src = f.read()
         if src.count(old_snip) != 1:
-            return (
-                False,
-                "Target snippet unique match nahi hua (0 ya >1 matches). Safe abort kiya gaya.",
-            )
+            return False, "Target snippet unique match nahi hua; abort kiya gaya."
         patched_src = src.replace(old_snip, new_snip, 1)
         ast.parse(patched_src)
         compile(patched_src, SCRIPT_PATH, "exec")
@@ -3006,12 +2985,7 @@ def apply_pending_ai_patch() -> tuple[bool, str]:
             f.write(patched_src)
         log_patch_audit_db("APPLIED", summary, backup_file)
         PENDING_AI_PATCH = {}
-        return (
-            True,
-            f"Patch apply aur syntax-verify ho gaya! Backup: {os.path.basename(backup_file)}",
-        )
-    except SyntaxError as se:
-        return False, f"SyntaxError aaya; file edit nahi ki gayi: {se}"
+        return True, f"Patch apply ho gaya! Backup: {os.path.basename(backup_file)}"
     except Exception as exc:
         _record_error("apply_patch", exc)
         return False, f"Patch apply fail: {exc}"
@@ -3028,13 +3002,13 @@ def rollback_latest_backup() -> tuple[bool, str]:
         compile(b_src, SCRIPT_PATH, "exec")
         shutil.copy2(b_file, SCRIPT_PATH)
         log_patch_audit_db("ROLLBACK", f"Restored {os.path.basename(b_file)}", b_file)
-        return True, f"Rollback safaltapoorvak ho gaya: {os.path.basename(b_file)}"
+        return True, f"Rollback ho gaya: {os.path.basename(b_file)}"
     except Exception as exc:
         return False, f"Rollback fail: {exc}"
 
 
 # ==============================================================================
-# DISPLAY FORMATTERS (ALL SITES, INSTRUMENTS, API REPORT, AGING, HEALTH, CSV)
+# DISPLAY FORMATTERS (ALL SITES, DASHBOARD + DTA + TAGSTREAM, API REPORT, AGING)
 # ==============================================================================
 def build_all_sites_page(
     analysis: dict[str, Any], page: int = 1, page_size: int = 5
@@ -3136,11 +3110,15 @@ def build_instruments_page(
         if str(sid).isdigit():
             dash = scrape_site_dashboard_details(session, d)
             insts = dash.get("instruments") or []
+            s_found = dash.get("streams_found") or []
+            if s_found:
+                card_lines.append(
+                    f"│  {b} Streams: <code>{esc(', '.join(s_found))}</code>"
+                )
             if insts:
                 card_lines.extend(group_readings_by_tank(insts))
             else:
-                reason = dash.get("error") or "No tag values returned"
-                card_lines.append(f"│  • Readings: <code>{esc(reason)}</code>")
+                card_lines.append("│  • Readings: <code>No tag values</code>")
         else:
             card_lines.append("│  • Readings: <code>Site ID missing</code>")
 
@@ -3195,14 +3173,19 @@ def build_site_dashboard_card(
         dash = scrape_site_dashboard_details(session, dev)
         if dash.get("url"):
             lines.append(f"  {b} URL    : <code>{esc(dash['url'])}</code>")
+        s_found = dash.get("streams_found") or []
+        lines.append(
+            f"  {b} Streams: <code>{esc(', '.join(s_found) if s_found else 'DASHBOARD / DTA / TAGSTREAM')}</code>"
+        )
+
         insts = dash.get("instruments") or []
         if insts:
-            lines.append(f"\n  {b} <b>{sc('LIVE TAGS & TANKS')}</b>")
+            lines.append(
+                f"\n  {b} <b>{sc('DASHBOARD • DTA • TAGSTREAM (mm & L)')}</b>"
+            )
             lines.extend(group_readings_by_tank(insts))
         else:
-            lines.append(
-                f"  • Readings: <code>{esc(dash.get('error') or 'No tag values')}</code>"
-            )
+            lines.append("  • Readings: <code>No tag values</code>")
 
         rep = dash.get("api_report") or {}
         if rep:
@@ -3217,7 +3200,9 @@ def build_site_dashboard_card(
                     f"  {b} Latest : <code>{esc(rep['latest_result'])}</code>"
                 )
     else:
-        lines.append("  • Dashboard / Excise WS ke liye Site ID available nahi hai.")
+        lines.append(
+            "  • Dashboard / DTA / TagStream ke liye Site ID available nahi hai."
+        )
 
     return "\n".join(lines)
 
@@ -3242,7 +3227,9 @@ def build_api_report_card(
             f"  • <b>{lbl}</b>: Site ID nahi mila."
         )
 
-    rep = fetch_site_api_report(session, sid, report_date=rdate, vat_code=vat_code)
+    rep = fetch_site_api_report(
+        session, sid, report_date=rdate, vat_code=vat_code
+    )
     v_list = rep.get("vat_codes") or []
     v_disp = ", ".join(v_list[:8]) if v_list else "None"
 
@@ -3259,7 +3246,9 @@ def build_api_report_card(
     if rep.get("latest_ts"):
         lines.append(f"  {b} Latest TS : <code>{esc(rep['latest_ts'])}</code>")
     if rep.get("latest_result"):
-        lines.append(f"  {b} Latest Res: <code>{esc(rep['latest_result'])}</code>")
+        lines.append(
+            f"  {b} Latest Res: <code>{esc(rep['latest_result'])}</code>"
+        )
 
     pairs = rep.get("pairs") or []
     if pairs:
@@ -3272,8 +3261,6 @@ def build_api_report_card(
                 f"[{esc(p.get('vat_code','-'))}] ({has_i}→{has_f}): "
                 f"<code>{esc(p.get('delta_text',''))}</code>"
             )
-    elif rep.get("error"):
-        lines.append(f"  • Note: <code>{esc(rep['error'])}</code>")
     else:
         lines.append("  • Is date ke liye koi API request record nahi mila.")
 
@@ -3345,24 +3332,23 @@ def build_fleet_csv_bytes(analysis: dict[str, Any]) -> io.BytesIO:
 
 
 # ==============================================================================
-# DEMO ALERT SIMULATOR & BACKGROUND POLLING LOOP
+# DEMO ALERT SIMULATOR & BACKGROUND POLLING LOOP (STOPS M2M WHEN BOT OFF/MAINT)
 # ==============================================================================
 async def run_demo_alert(bot, chat_id: int, demo_kind: str) -> None:
     snap = LAST_SNAPSHOT.get(chat_id) or {}
     devs = snap.get("assigned_devices") or []
-    sample = devs[0] if devs else {
-        "industry": "DEMO DISTILLERY UNIT",
-        "site": "Distillery",
-        "serial_no": "2210100999",
-        "site_id": "2210100999",
-        "device_type": "M2M-PRO",
-        "firmware": "v4.2",
-        "is_connected": False,
-        "is_stale": False,
-        "display_time": datetime.now(IST).strftime("%d-%b-%Y %I:%M:%S %p IST"),
-        "last_seen": datetime.now(timezone.utc) - timedelta(hours=3),
-        "offline_duration": timedelta(hours=3),
-    }
+    sample = (
+        devs[0]
+        if devs
+        else {
+            "industry": "DEMO DISTILLERY UNIT",
+            "site": "Distillery",
+            "serial_no": "2210100999",
+            "site_id": "2210100999",
+            "is_connected": False,
+            "offline_duration": timedelta(hours=3),
+        }
+    )
 
     lbl = format_industry_site_label(
         sample.get("industry", "DEMO SITE"), sample.get("site", "Unit")
@@ -3370,34 +3356,20 @@ async def run_demo_alert(bot, chat_id: int, demo_kind: str) -> None:
     ser = esc(sample.get("serial_no", "N/A"))
 
     if demo_kind == "2h":
-        msg = (
-            f"{themed_box(sc('DEMO ALERT — 2H DOWN'))}\n"
-            f"  ▸ Site   : <b>{lbl}</b> (Serial: <code>{ser}</code>)\n"
-            f"  ▸ Stage  : 2h offline threshold triggered."
-        )
+        msg = f"{themed_box(sc('DEMO ALERT — 2H DOWN'))}\n  ▸ Site: <b>{lbl}</b> (<code>{ser}</code>) — 2h offline."
     elif demo_kind == "10h":
-        msg = (
-            f"{themed_box(sc('DEMO ALERT — 10H DOWN'))}\n"
-            f"  ▸ Site   : <b>{lbl}</b> (Serial: <code>{ser}</code>)\n"
-            f"  ▸ Stage  : 10h prolonged outage warning."
-        )
+        msg = f"{themed_box(sc('DEMO ALERT — 10H DOWN'))}\n  ▸ Site: <b>{lbl}</b> (<code>{ser}</code>) — 10h offline."
     elif demo_kind == "1d":
-        msg = (
-            f"{themed_box(sc('DEMO ALERT — 1D CRITICAL'))}\n"
-            f"  ▸ Site   : <b>{lbl}</b> (Serial: <code>{ser}</code>)\n"
-            f"  ▸ Stage  : 24h+ critical downtime escalation."
-        )
+        msg = f"{themed_box(sc('DEMO ALERT — 1D CRITICAL'))}\n  ▸ Site: <b>{lbl}</b> (<code>{ser}</code>) — 24h+ offline."
     else:
-        msg = (
-            f"{themed_box(sc('DEMO ALERT — RECOVERED'))}\n"
-            f"  ▸ Site   : <b>{lbl}</b> (Serial: <code>{ser}</code>)\n"
-            f"  ▸ Status : {small_status_dot(True)} <b>CONNECTED</b> — telemetry restored."
-        )
+        msg = f"{themed_box(sc('DEMO ALERT — RECOVERED'))}\n  ▸ Site: <b>{lbl}</b> (<code>{ser}</code>) — {small_status_dot(True)} CONNECTED."
 
     await safe_send_html(bot, chat_id, msg)
 
 
 async def _emit_alert_or_digest(bot, chat_id: int, html_msg: str) -> None:
+    if not BOT_ENABLED or MAINTENANCE_MODE:
+        return
     if NOTIF_STYLE == "digest":
         DIGEST_QUEUE.setdefault(chat_id, []).append(html_msg)
         return
@@ -3417,6 +3389,8 @@ async def background_poll_loop(app) -> None:
                 continue
 
             for chat_id, sess_data in list(USER_SESSIONS.items()):
+                if not BOT_ENABLED or MAINTENANCE_MODE:
+                    break
                 if sess_data.get("step") != "authenticated":
                     continue
 
@@ -3438,6 +3412,8 @@ async def background_poll_loop(app) -> None:
                 save_snapshot_db(chat_id, analysis)
 
                 for d in analysis.get("assigned_devices") or []:
+                    if not BOT_ENABLED or MAINTENANCE_MODE:
+                        break
                     ser = str(d.get("serial_no") or "")
                     if not ser:
                         continue
@@ -3485,11 +3461,15 @@ async def background_poll_loop(app) -> None:
                                 await _emit_alert_or_digest(
                                     app.bot,
                                     chat_id,
-                                    f"• <b>OFFLINE{esc(pin_tag)} ({esc(stage.replace('down_',''))}):</b> "
+                                    f"• <b>OFFLINE{esc(pin_tag)} ({esc(stage.replace('down',''))}):</b> "
                                     f"<b>{lbl}</b> (<code>{esc(ser)}</code>) — Off <code>{esc(dur)}</code>",
                                 )
 
-                if NOTIF_STYLE == "digest":
+                if (
+                    BOT_ENABLED
+                    and not MAINTENANCE_MODE
+                    and NOTIF_STYLE == "digest"
+                ):
                     q_list = DIGEST_QUEUE.get(chat_id) or []
                     if len(q_list) >= 5:
                         DIGEST_QUEUE[chat_id] = []
@@ -3509,25 +3489,21 @@ async def background_poll_loop(app) -> None:
 # ==============================================================================
 # COMMAND & MESSAGE HANDLERS
 # ==============================================================================
-def _check_bot_gate(user_id: int | None, chat_id: int | None = None) -> str | None:
-    if is_admin(user_id, chat_id):
-        return None
-    if not BOT_ENABLED:
-        return "Bot filhal offline/disabled hai."
-    if MAINTENANCE_MODE:
-        return MAINTENANCE_MSG
-    return None
-
-
-async def _prompt_m2m_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _prompt_m2m_login(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id if update.effective_user else None
-    gate_err = _check_bot_gate(user_id, chat_id)
-    if gate_err:
-        await safe_send_html(context.bot, chat_id, esc(gate_err))
+    blocked, reason = is_m2m_blocked(user_id, chat_id)
+    if blocked:
+        await safe_send_html(
+            context.bot,
+            chat_id,
+            f"⛔ M2M band hai: <code>{esc(reason)}</code>",
+            reply_markup=current_keyboard_for_chat(chat_id, user_id),
+        )
         return
 
-    GAME_SESSIONS.pop(chat_id, None)
     USER_SESSIONS[chat_id] = {"step": "awaiting_username"}
     AWAITING_INPUT[chat_id] = {"action": "login_user"}
     await safe_send_html(
@@ -3535,16 +3511,18 @@ async def _prompt_m2m_login(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         chat_id,
         f"{themed_box(sc('M2M PORTAL LOGIN'), BASE_URL)}\n"
         "  ▸ Apna EnviroFRONT / M2M Portal <b>Username</b> bhejein:",
-        reply_markup=guest_keyboard_for_chat(chat_id),
+        reply_markup=current_keyboard_for_chat(chat_id, user_id),
     )
 
 
-async def _prompt_admin_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _prompt_admin_login(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     chat_id = update.effective_chat.id
     user = update.effective_user
     user_id = user.id if user else None
 
-    if user_id is None or int(user_id) != int(ADMIN_TG_ID):
+    if not is_admin_user(user_id):
         await safe_send_html(
             context.bot,
             chat_id,
@@ -3553,30 +3531,45 @@ async def _prompt_admin_login(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    GAME_SESSIONS.pop(chat_id, None)
     AWAITING_INPUT[chat_id] = {"action": "admin_login_pass"}
     await safe_send_html(
         context.bot,
         chat_id,
-        f"{themed_box(sc('ADMIN AUTHENTICATION'), 'Admin Panel Access')}\n"
+        f"{themed_box(sc('ADMIN AUTHENTICATION'), 'Admin Panel & Settings Access')}\n"
         "  ▸ Apna <b>Admin Password</b> bhejein:",
         reply_markup=current_keyboard_for_chat(chat_id, user_id),
     )
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_start(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     chat_id = update.effective_chat.id
     user = update.effective_user
     user_id = user.id if user else None
 
-    gate_err = _check_bot_gate(user_id, chat_id)
-    if gate_err:
-        await safe_send_html(context.bot, chat_id, esc(gate_err))
-        return
-
     AWAITING_INPUT.pop(chat_id, None)
-    GAME_SESSIONS.pop(chat_id, None)
-    AI_CHAT_MODE.discard(chat_id)
+
+    blocked, reason = is_m2m_blocked(user_id, chat_id)
+    if blocked:
+        if is_admin_user(user_id):
+            MENU_STATE[chat_id] = "admin_menu"
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"{themed_box(sc('BOT OFF / MAINTENANCE'), 'Admin Settings Active')}\n"
+                f"  ▸ Status: <code>{esc(reason)}</code>\n"
+                "  ▸ M2M features band hain; sirf <b>🛡 Admin Panel</b> / <b>⚙ Settings</b> on hain.",
+                reply_markup=admin_only_keyboard(),
+            )
+        else:
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"⛔ <code>{esc(reason)}</code>",
+                reply_markup=guest_reply_keyboard(user_id, chat_id),
+            )
+        return
 
     if require_auth(chat_id):
         MENU_STATE[chat_id] = "main"
@@ -3601,26 +3594,31 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     MENU_STATE[chat_id] = "guest"
     MENU_STACK[chat_id] = ["guest"]
     welcome = (
-        f"{themed_box(sc(CLIENT_NAME + ' — TELEMETRY SUITE'), 'EnviroFRONT M2M & Excise Operations')}\n"
+        f"{themed_box(sc(CLIENT_NAME + ' — TELEMETRY SUITE'), 'DASHBOARD • DTA • TAGSTREAM • EXCISE')}\n"
         f"{get_theme()['bar']}\n"
-        "  ▸ M2M portal data ke liye <b>🔐 M2M Login</b> dabayein.\n"
+        "  ▸ M2M portal ke liye <b>🔐 M2M Login</b> dabayein.\n"
         "  ▸ Admin controls ke liye alag se <b>🛡 Admin Login</b> dabayein.\n"
-        "  ▸ Login se pehle <b>📖 Manual</b> ya <b>🎮 Games Lounge</b> dekhein."
+        "  ▸ Bot &amp; telemetry sawaalon ke liye <b>🤖 AI Suite</b> dabayein."
     )
     await safe_send_html(
         context.bot,
         chat_id,
         welcome,
-        reply_markup=guest_reply_keyboard(),
+        reply_markup=guest_reply_keyboard(user_id, chat_id),
     )
 
 
-async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_login(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     await _prompt_m2m_login(update, context)
 
 
-async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_logout(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     chat_id = update.effective_chat.id
+    user_id = update.effective_user.id if update.effective_user else None
     sess_data = USER_SESSIONS.pop(chat_id, None)
     if sess_data and sess_data.get("session"):
         try:
@@ -3629,32 +3627,32 @@ async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             pass
     ADMIN_UNLOCKED_CHATS.discard(chat_id)
     AWAITING_INPUT.pop(chat_id, None)
-    AI_CHAT_MODE.discard(chat_id)
     MENU_STATE[chat_id] = "guest"
     MENU_STACK[chat_id] = ["guest"]
     await safe_send_html(
         context.bot,
         chat_id,
-        f"{themed_box(sc('LOGGED OUT'))}\n  ▸ M2M aur Admin session band kar diya gaya hai.",
-        reply_markup=guest_reply_keyboard(),
+        f"{themed_box(sc('LOGGED OUT'))}\n  ▸ Session band kar diya gaya hai.",
+        reply_markup=current_keyboard_for_chat(chat_id, user_id),
     )
 
 
-async def cmd_manual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_manual(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id if update.effective_user else None
     manual_txt = (
         f"{themed_box(sc('OPERATOR MANUAL'))}\n"
         f"{get_theme()['bar']}\n"
-        "  ▸ <b>🔐 M2M Login</b>: EnviroFRONT / M2M logger username &amp; password se login.\n"
+        "  ▸ <b>🔐 M2M Login</b>: EnviroFRONT / M2M username &amp; password login.\n"
         "  ▸ <b>🛡 Admin Login</b>: Alag se Admin password se Admin Panel unlock.\n"
-        "  ▸ <b>◈ Status / ◈ All Sites</b>: Fleet overview aur paginated site list.\n"
-        "  ▸ <b>🌐 Site Dashboard</b>: Live tank `mm` / `L` readings, tags aur Excise summary.\n"
-        "  ▸ <b>📡 API Report</b>: Today / Custom Date / Site Excise API (`I` → `F`) report.\n"
-        "  ▸ <b>📐 Instruments</b>: Sabhi sites ke instruments &amp; tanks (with zero/drift flags).\n"
+        "  ▸ <b>🌐 Site Dashboard</b>: <code>DASHBOARD</code>, <code>DTA</code>, aur <code>TAGSTREAM</code> se mm &amp; L readings.\n"
+        "  ▸ <b>📡 API Report</b>: Today / Custom Date / Site Excise API (I → F) report.\n"
+        "  ▸ <b>📐 Instruments</b>: Tanks &amp; instruments with zero/drift flags.\n"
         "  ▸ <b>⏳ Aging</b>: Offline buckets (<code>&lt;1D</code> se <code>&gt;1Y</code>).\n"
-        "  ▸ <b>⭐ Watchlist</b>: Priority pinned sites &amp; alerts.\n"
-        "  ▸ <b>🤖 AI Suite</b>: DeepSeek + Groq grounded AI brief aur Q&amp;A (anti-loop protected)."
+        "  ▸ <b>⚙ Settings</b>: Themes, Notification mode, AI Provider, aur Health.\n"
+        "  ▸ <b>🤖 AI Suite</b>: DeepSeek + Groq AI (bot aur telemetry sawaalon ke liye)."
     )
     await safe_send_html(
         context.bot,
@@ -3674,7 +3672,9 @@ async def _refresh_or_get_snapshot(
     session = ensure_live_session(chat_id, sess_data)
     if not session:
         await safe_send_html(
-            bot, chat_id, "Session available nahi hai. Kripya dobara M2M Login karein."
+            bot,
+            chat_id,
+            "Session available nahi hai. Kripya dobara M2M Login karein.",
         )
         return None
 
@@ -3715,7 +3715,11 @@ async def _force_fresh_snapshot(
 
 
 async def _render_paginated_state(
-    chat_id: int, user_id: int | None, sess_data: dict[str, Any], bot, delta: int = 0
+    chat_id: int,
+    user_id: int | None,
+    sess_data: dict[str, Any],
+    bot,
+    delta: int = 0,
 ) -> None:
     st = LAST_PAGE_STATE.get(chat_id) or {"kind": "all_sites", "page": 1}
     kind = st.get("kind", "all_sites")
@@ -3728,7 +3732,9 @@ async def _render_paginated_state(
     session = sess_data.get("session")
 
     if kind == "all_sites":
-        txt, page, total_p = build_all_sites_page(analysis, page=page, page_size=5)
+        txt, page, total_p = build_all_sites_page(
+            analysis, page=page, page_size=5
+        )
     elif kind == "online":
         txt, page, total_p = build_filtered_devices_page(
             analysis.get("online_list") or [],
@@ -3788,7 +3794,7 @@ async def _render_paginated_state(
             dev_obj = devs[page - 1]
             msg_w = await bot.send_message(
                 chat_id=chat_id,
-                text=f"Site dashboard fetch ho raha hai (#{page}/{total_p})...",
+                text=f"Site dashboard (DASHBOARD/DTA/TAGSTREAM) fetch ho raha hai (#{page}/{total_p})...",
             )
             txt = await asyncio.to_thread(
                 build_site_dashboard_card,
@@ -3825,18 +3831,31 @@ async def handle_text(
     user = update.effective_user
     user_id = user.id if user else None
     text = update.message.text.strip()
-    low = text.lower()
 
-    gate_err = _check_bot_gate(user_id, chat_id)
-    if gate_err:
-        await safe_send_html(context.bot, chat_id, esc(gate_err))
-        return
+    global BOT_ENABLED, MAINTENANCE_MODE, MAINTENANCE_MSG, REFRESH_INTERVAL_SEC, NOTIF_STYLE, ACTIVE_THEME, AI_PROVIDER_MODE
 
     # Universal Main Menu & Back shortcuts
     if text in ("🏠 Main Menu", "Main Menu", "/menu"):
         AWAITING_INPUT.pop(chat_id, None)
-        GAME_SESSIONS.pop(chat_id, None)
-        AI_CHAT_MODE.discard(chat_id)
+        blocked, reason = is_m2m_blocked(user_id, chat_id)
+        if blocked:
+            if is_admin_user(user_id):
+                MENU_STATE[chat_id] = "admin_menu"
+                await safe_send_html(
+                    context.bot,
+                    chat_id,
+                    f"{themed_box(sc('BOT OFF / MAINTENANCE'), 'Admin Controls Active')}\n  ▸ <code>{esc(reason)}</code>",
+                    reply_markup=admin_only_keyboard(),
+                )
+            else:
+                await safe_send_html(
+                    context.bot,
+                    chat_id,
+                    f"⛔ <code>{esc(reason)}</code>",
+                    reply_markup=guest_reply_keyboard(user_id, chat_id),
+                )
+            return
+
         if require_auth(chat_id):
             MENU_STATE[chat_id] = "main"
             MENU_STACK[chat_id] = ["main"]
@@ -3853,7 +3872,7 @@ async def handle_text(
                 context.bot,
                 chat_id,
                 f"{themed_box(sc('GUEST PORTAL'))}",
-                reply_markup=guest_reply_keyboard(),
+                reply_markup=guest_reply_keyboard(user_id, chat_id),
             )
         return
 
@@ -3865,7 +3884,7 @@ async def handle_text(
         await _prompt_admin_login(update, context)
         return
 
-    # Awaiting user input flow
+    # Awaiting inputs
     awaiting = AWAITING_INPUT.get(chat_id)
     if awaiting:
         action = awaiting.get("action")
@@ -3876,7 +3895,7 @@ async def handle_text(
                 await update.message.delete()
             except Exception:
                 pass
-            if user_id is not None and int(user_id) == int(ADMIN_TG_ID) and hmac.compare_digest(
+            if is_admin_user(user_id) and hmac.compare_digest(
                 text, ADMIN_PASSWORD
             ):
                 ADMIN_UNLOCKED_CHATS.add(chat_id)
@@ -3884,7 +3903,7 @@ async def handle_text(
                 await safe_send_html(
                     context.bot,
                     chat_id,
-                    f"{themed_box(sc('ADMIN UNLOCKED'), 'Admin Panel Ready')}",
+                    f"{themed_box(sc('ADMIN UNLOCKED'), 'Admin Panel & Settings Ready')}",
                     reply_markup=admin_sub_keyboard(),
                 )
             else:
@@ -3894,6 +3913,62 @@ async def handle_text(
                     "❌ Galat Admin Password.",
                     reply_markup=current_keyboard_for_chat(chat_id, user_id),
                 )
+            return
+
+        if action == "admin_sync_sec" and is_admin(user_id, chat_id):
+            try:
+                sec = int(text)
+                if 15 <= sec <= 3600:
+                    REFRESH_INTERVAL_SEC = sec
+                    save_setting_db("refresh_sec", str(sec))
+                    await safe_send_html(
+                        context.bot,
+                        chat_id,
+                        f"Poll interval set to <b>{sec}s</b>.",
+                        reply_markup=admin_sub_keyboard(),
+                    )
+                    return
+            except ValueError:
+                pass
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                "15 se 3600 ke beech valid seconds bhejein.",
+                reply_markup=admin_sub_keyboard(),
+            )
+            return
+
+        if action == "admin_maint_msg" and is_admin(user_id, chat_id):
+            MAINTENANCE_MSG = text[:240]
+            save_setting_db("maint_msg", MAINTENANCE_MSG)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"Maintenance message updated: <code>{esc(MAINTENANCE_MSG)}</code>",
+                reply_markup=admin_sub_keyboard(),
+            )
+            return
+
+        if action == "ai_ask":
+            ans = await asyncio.to_thread(
+                answer_ai_query, text, LAST_SNAPSHOT.get(chat_id)
+            )
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"{themed_box(sc(CLIENT_NAME + ' — AI ASSISTANT'))}\n{get_theme()['bar']}\n{ans}",
+                reply_markup=current_keyboard_for_chat(chat_id, user_id),
+            )
+            return
+
+        blocked, reason = is_m2m_blocked(user_id, chat_id)
+        if blocked:
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"⛔ M2M band hai: <code>{esc(reason)}</code>",
+                reply_markup=current_keyboard_for_chat(chat_id, user_id),
+            )
             return
 
         if action == "login_user":
@@ -3906,7 +3981,7 @@ async def handle_text(
                 context.bot,
                 chat_id,
                 "Ab apna EnviroFRONT / M2M Portal <b>Password</b> bhejein:",
-                reply_markup=guest_keyboard_for_chat(chat_id),
+                reply_markup=current_keyboard_for_chat(chat_id, user_id),
             )
             return
 
@@ -3919,7 +3994,8 @@ async def handle_text(
             uname = str(sess_tmp.get("username") or "").strip()
             pword = text
             wait_m = await context.bot.send_message(
-                chat_id=chat_id, text="EnviroFRONT / M2M portal mein login ho raha hai..."
+                chat_id=chat_id,
+                text="EnviroFRONT / M2M portal mein login ho raha hai...",
             )
             sess_obj, err = await asyncio.to_thread(
                 login_envirofront, uname, pword
@@ -3978,7 +4054,7 @@ async def handle_text(
                 context.bot,
                 chat_id,
                 "Session expired. Kripya <b>🔐 M2M Login</b> karein.",
-                reply_markup=guest_reply_keyboard(),
+                reply_markup=guest_reply_keyboard(user_id, chat_id),
             )
             return
 
@@ -4022,7 +4098,9 @@ async def handle_text(
 
         if action == "pin_site_query":
             added, lst = toggle_watchlist_site(chat_id, text)
-            state_txt = "pinned to Watchlist" if added else "removed from Watchlist"
+            state_txt = (
+                "pinned to Watchlist" if added else "removed from Watchlist"
+            )
             await safe_send_html(
                 context.bot,
                 chat_id,
@@ -4034,7 +4112,11 @@ async def handle_text(
         if action == "custom_date_report":
             devs = (analysis or {}).get("assigned_devices") or []
             target = next(
-                (d for d in devs if str(d.get("site_id") or "").strip().isdigit()),
+                (
+                    d
+                    for d in devs
+                    if str(d.get("site_id") or "").strip().isdigit()
+                ),
                 None,
             )
             if target and session:
@@ -4092,141 +4174,271 @@ async def handle_text(
                 )
             return
 
-        if action == "ai_ask":
-            ans = await asyncio.to_thread(
-                answer_ai_query, text, analysis or {}
-            )
+    # Admin Panel & Settings buttons (allowed even when Bot OFF or Maintenance ON for Admin)
+    if is_admin(user_id, chat_id):
+        if text == "🛡 Admin Panel":
+            push_menu_state(chat_id, "admin_menu")
             await safe_send_html(
                 context.bot,
                 chat_id,
-                f"{themed_box(sc(CLIENT_NAME + ' — AI ASSISTANT'))}\n{get_theme()['bar']}\n{ans}",
-                reply_markup=main_reply_keyboard(user_id, chat_id),
-            )
-            return
-
-        if action == "admin_sync_sec" and is_admin(user_id, chat_id):
-            global REFRESH_INTERVAL_SEC
-            try:
-                sec = int(text)
-                if 15 <= sec <= 3600:
-                    REFRESH_INTERVAL_SEC = sec
-                    save_setting_db("refresh_sec", str(sec))
-                    await safe_send_html(
-                        context.bot,
-                        chat_id,
-                        f"Poll interval set to <b>{sec}s</b>.",
-                        reply_markup=admin_sub_keyboard(),
-                    )
-                    return
-            except ValueError:
-                pass
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                "15 se 3600 ke beech valid seconds bhejein.",
+                f"{themed_box(sc('ADMIN AUTHORITY PANEL'), 'Bot: ' + ('ON' if BOT_ENABLED else 'OFF') + ' | Maint: ' + ('ON' if MAINTENANCE_MODE else 'OFF'))}",
                 reply_markup=admin_sub_keyboard(),
             )
             return
 
-        if action == "admin_maint_msg" and is_admin(user_id, chat_id):
-            global MAINTENANCE_MSG
-            MAINTENANCE_MSG = text[:240]
-            save_setting_db("maint_msg", MAINTENANCE_MSG)
+        if text == "⚙ Settings":
+            push_menu_state(chat_id, "settings_menu")
             await safe_send_html(
                 context.bot,
                 chat_id,
-                f"Maintenance message updated: <code>{esc(MAINTENANCE_MSG)}</code>",
+                f"{themed_box(sc('SETTINGS'), 'Theme: ' + get_theme()['label'] + ' | AI: ' + AI_PROVIDER_MODE.upper())}",
+                reply_markup=settings_sub_keyboard(user_id, chat_id),
+            )
+            return
+
+        if text == "🤖 AI Provider":
+            cycle = {"auto": "deepseek", "deepseek": "groq", "groq": "auto"}
+            AI_PROVIDER_MODE = cycle.get(AI_PROVIDER_MODE, "auto")
+            save_setting_db("ai_mode", AI_PROVIDER_MODE)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"AI Provider Mode set to <b>{esc(AI_PROVIDER_MODE.upper())}</b>.",
+                reply_markup=settings_sub_keyboard(user_id, chat_id),
+            )
+            return
+
+        if text == "🎨 Themes":
+            push_menu_state(chat_id, "theme_menu")
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"{themed_box(sc('UI THEMES'), 'Current: ' + get_theme()['label'])}",
+                reply_markup=theme_sub_keyboard(),
+            )
+            return
+
+        theme_btn_map = {
+            "Theme: Obsidian": "obsidian",
+            "Theme: Minimal": "minimal",
+            "Theme: Cyber": "cyber",
+            "Theme: Royal": "royal",
+        }
+        if text in theme_btn_map:
+            ACTIVE_THEME = theme_btn_map[text]
+            save_setting_db("active_theme", ACTIVE_THEME)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"{themed_box(sc('THEME APPLIED'), get_theme()['label'])}",
+                reply_markup=theme_sub_keyboard(),
+            )
+            return
+
+        if text == "🔔 Notif & Demo":
+            push_menu_state(chat_id, "notif_menu")
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"{themed_box(sc('NOTIFICATIONS & DEMO'), 'Mode: ' + NOTIF_STYLE)}",
+                reply_markup=notif_demo_sub_keyboard(),
+            )
+            return
+
+        mode_btn_map = {
+            "Mode: Detailed": "detailed",
+            "Mode: Compact": "compact",
+            "Mode: Alerts Only": "alerts_only",
+            "Mode: Digest": "digest",
+        }
+        if text in mode_btn_map:
+            NOTIF_STYLE = mode_btn_map[text]
+            save_setting_db("notif_style", NOTIF_STYLE)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"Notification mode set to <b>{esc(NOTIF_STYLE)}</b>.",
+                reply_markup=notif_demo_sub_keyboard(),
+            )
+            return
+
+        if text == "Demo: 2h Down":
+            await run_demo_alert(context.bot, chat_id, "2h")
+            return
+        if text == "Demo: 10h Down":
+            await run_demo_alert(context.bot, chat_id, "10h")
+            return
+        if text == "Demo: 1d Down":
+            await run_demo_alert(context.bot, chat_id, "1d")
+            return
+        if text == "Demo: Recovered":
+            await run_demo_alert(context.bot, chat_id, "recovered")
+            return
+
+        if text == "⏱ Sync Interval":
+            AWAITING_INPUT[chat_id] = {"action": "admin_sync_sec"}
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"Current interval: <b>{REFRESH_INTERVAL_SEC}s</b>. Naya interval (15–3600s) bhejein:",
                 reply_markup=admin_sub_keyboard(),
             )
             return
 
-    # Guest & Games Lounge flow
-    if not require_auth(chat_id):
-        g_sess = GAME_SESSIONS.get(chat_id)
-        if g_sess:
-            g_type = g_sess.get("game")
-            if g_type == "ttt" and text in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
-                out, _ = play_ttt_turn(chat_id, int(text))
-                await safe_send_html(
-                    context.bot,
-                    chat_id,
-                    out,
-                    reply_markup=guest_keyboard_for_chat(chat_id),
-                )
-                return
-            if g_type == "guess" and text.isdigit():
-                out, _ = play_guess_turn(chat_id, int(text))
-                await safe_send_html(
-                    context.bot,
-                    chat_id,
-                    out,
-                    reply_markup=guest_keyboard_for_chat(chat_id),
-                )
-                return
-            if g_type == "rps" and any(
-                w in low for w in ("rock", "paper", "scissor")
-            ):
-                out, _ = play_rps_turn(chat_id, text)
-                await safe_send_html(
-                    context.bot,
-                    chat_id,
-                    out,
-                    reply_markup=guest_keyboard_for_chat(chat_id),
-                )
-                return
-
-        if text in ("🔐 M2M Login", "🔐 Login"):
-            await _prompt_m2m_login(update, context)
-            return
-        if text == "📖 Manual":
-            await cmd_manual(update, context)
-            return
-        if text == "🎮 Games Lounge":
-            push_menu_state(chat_id, "games_menu")
+        if text == "🛠 Maintenance":
+            MAINTENANCE_MODE = not MAINTENANCE_MODE
+            save_setting_db("maint_mode", "1" if MAINTENANCE_MODE else "0")
+            AWAITING_INPUT[chat_id] = {"action": "admin_maint_msg"}
             await safe_send_html(
                 context.bot,
                 chat_id,
-                f"{themed_box(sc('GAMES LOUNGE'))}\n  ▸ Koi mini-game chuniye:",
-                reply_markup=games_lounge_keyboard(),
-            )
-            return
-        if text == "🎲 Tic-Tac-Toe":
-            out = start_ttt_game(chat_id)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                out,
-                reply_markup=guest_keyboard_for_chat(chat_id),
-            )
-            return
-        if text == "🔢 Number Guess":
-            out = start_guess_game(chat_id)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                out,
-                reply_markup=guest_keyboard_for_chat(chat_id),
-            )
-            return
-        if text == "✂ Rock Paper Scissors":
-            out = start_rps_game(chat_id)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                out,
-                reply_markup=guest_keyboard_for_chat(chat_id),
+                f"Maintenance mode: <b>{'ON' if MAINTENANCE_MODE else 'OFF'}</b>.\n"
+                "Naya maintenance message bhejein (ya <b>⬅ Back</b> dabayein):",
+                reply_markup=admin_sub_keyboard(),
             )
             return
 
+        if text == "⚡ Bot ON/OFF":
+            BOT_ENABLED = not BOT_ENABLED
+            save_setting_db("bot_enabled", "1" if BOT_ENABLED else "0")
+            if not BOT_ENABLED:
+                DIGEST_QUEUE.clear()
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"Bot global state: <b>{'ENABLED (ON)' if BOT_ENABLED else 'DISABLED (OFF — M2M Band)'}</b>.",
+                reply_markup=current_keyboard_for_chat(chat_id, user_id),
+            )
+            return
+
+        if text == "🧹 Clear Alerts":
+            clear_all_alerts_for_chat(chat_id)
+            DIGEST_QUEUE.pop(chat_id, None)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                "Sabhi sent stage alerts aur digest queue clear kar diye gaye hain.",
+                reply_markup=admin_sub_keyboard(),
+            )
+            return
+
+        if text == "🤖 AI Patch & Logs":
+            push_menu_state(chat_id, "patch_menu")
+            err_src = LAST_ERROR_LOG.get("source") or "None"
+            err_msg = LAST_ERROR_LOG.get("error") or "No error logged"
+            patch_sum = PENDING_AI_PATCH.get("summary") or "None"
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"{themed_box(sc('AI PATCH & ERROR LOGS'))}\n"
+                f"  ▸ Last Error : <code>{esc(err_src)}</code> — {esc(err_msg)}\n"
+                f"  ▸ Pending Fix: <code>{esc(patch_sum)}</code>",
+                reply_markup=ai_patch_sub_keyboard(),
+            )
+            return
+
+        if text == "🛠 Generate AI Fix":
+            ok, info = await asyncio.to_thread(prepare_ai_error_patch)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"  ▸ {'AI Fix Ready' if ok else 'Fix Note'}: <code>{esc(info)}</code>",
+                reply_markup=ai_patch_sub_keyboard(),
+            )
+            return
+
+        if text == "✅ Apply AI Patch":
+            ok, info = await asyncio.to_thread(apply_pending_ai_patch)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"  ▸ {'Applied' if ok else 'Blocked'}: <code>{esc(info)}</code>",
+                reply_markup=ai_patch_sub_keyboard(),
+            )
+            return
+
+        if text == "📋 Error & Patch Logs":
+            lines = [f"{themed_box(sc('ERROR & PATCH AUDIT'))}"]
+            if LAST_ERROR_LOG:
+                lines.append(
+                    f"  ▸ Last Err ({esc(LAST_ERROR_LOG.get('time',''))}): "
+                    f"<code>{esc(LAST_ERROR_LOG.get('source',''))}</code> — {esc(LAST_ERROR_LOG.get('error',''))}"
+                )
+            else:
+                lines.append("  ▸ Koi error log nahi hai.")
+            for rec in reversed(PATCH_HISTORY[-6:]):
+                lines.append(
+                    f"  • [{esc(rec.get('action',''))}] {esc(rec.get('summary',''))} "
+                    f"(<code>{esc(os.path.basename(rec.get('backup','')))}</code>)"
+                )
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                "\n".join(lines),
+                reply_markup=ai_patch_sub_keyboard(),
+            )
+            return
+
+        if text == "↩ Rollback Backup":
+            ok, info = await asyncio.to_thread(rollback_latest_backup)
+            await safe_send_html(
+                context.bot,
+                chat_id,
+                f"  ▸ {esc(info)}",
+                reply_markup=admin_sub_keyboard(),
+            )
+            return
+
+    # AI Suite button works even before M2M login (answers bot & telemetry questions)
+    if text == "🤖 AI Suite":
+        snap = LAST_SNAPSHOT.get(chat_id)
+        if snap:
+            brief_html = await asyncio.to_thread(generate_ai_brief_text, snap)
+        else:
+            brief_html = await asyncio.to_thread(
+                answer_ai_query,
+                "Is bot ke main features, streams (DASHBOARD, DTA, TAGSTREAM, Excise), aging buckets, aur settings ka short overview do.",
+                None,
+            )
+        AWAITING_INPUT[chat_id] = {"action": "ai_ask"}
         await safe_send_html(
             context.bot,
             chat_id,
-            "Kripya <b>🔐 M2M Login</b> ya <b>🛡 Admin Login</b> dabayein, ya <b>🎮 Games Lounge</b> chuniye.",
-            reply_markup=guest_keyboard_for_chat(chat_id),
+            f"{themed_box(sc(CLIENT_NAME + ' — AI SUITE'))}\n{get_theme()['bar']}\n{brief_html}\n\n"
+            "  ▸ Bot ya telemetry ke baare mein koi sawaal poochhna ho to abhi type karein:",
+            reply_markup=current_keyboard_for_chat(chat_id, user_id),
         )
         return
 
-    # Authenticated flow
+    if text == "📖 Manual":
+        await cmd_manual(update, context)
+        return
+
+    # Block all M2M operations when Bot is OFF or in Maintenance Mode
+    blocked, reason = is_m2m_blocked(user_id, chat_id)
+    if blocked:
+        await safe_send_html(
+            context.bot,
+            chat_id,
+            f"⛔ M2M band hai: <code>{esc(reason)}</code>",
+            reply_markup=current_keyboard_for_chat(chat_id, user_id),
+        )
+        return
+
+    # Guest flow
+    if not require_auth(chat_id):
+        if text in ("🔐 M2M Login", "🔐 Login"):
+            await _prompt_m2m_login(update, context)
+            return
+        await safe_send_html(
+            context.bot,
+            chat_id,
+            "Kripya <b>🔐 M2M Login</b> dabayein, ya <b>🤖 AI Suite</b> / <b>📖 Manual</b> dekhein.",
+            reply_markup=guest_reply_keyboard(user_id, chat_id),
+        )
+        return
+
+    # Authenticated M2M flow
     sess_data = require_auth(chat_id)
     assert sess_data is not None
 
@@ -4247,8 +4459,14 @@ async def handle_text(
         await cmd_logout(update, context)
         return
 
-    if text == "📖 Manual":
-        await cmd_manual(update, context)
+    if text == "⚙ Settings":
+        push_menu_state(chat_id, "settings_menu")
+        await safe_send_html(
+            context.bot,
+            chat_id,
+            f"{themed_box(sc('SETTINGS'), 'Theme: ' + get_theme()['label'] + ' | Notif: ' + NOTIF_STYLE)}",
+            reply_markup=settings_sub_keyboard(user_id, chat_id),
+        )
         return
 
     if text == "◈ Status":
@@ -4358,7 +4576,11 @@ async def handle_text(
         )
         devs = (analysis or {}).get("assigned_devices") or []
         target = next(
-            (d for d in devs if str(d.get("site_id") or "").strip().isdigit()),
+            (
+                d
+                for d in devs
+                if str(d.get("site_id") or "").strip().isdigit()
+            ),
             None,
         )
         if target and sess_data.get("session"):
@@ -4493,23 +4715,6 @@ async def handle_text(
             )
         return
 
-    if text == "🤖 AI Suite":
-        analysis = await _refresh_or_get_snapshot(
-            chat_id, sess_data, context.bot
-        )
-        brief_html = await asyncio.to_thread(
-            generate_ai_brief_text, analysis or {}
-        )
-        AWAITING_INPUT[chat_id] = {"action": "ai_ask"}
-        await safe_send_html(
-            context.bot,
-            chat_id,
-            f"{themed_box(sc(CLIENT_NAME + ' — AI BRIEF'))}\n{get_theme()['bar']}\n{brief_html}\n\n"
-            "  ▸ Koi sawaal poochhna ho to abhi type karein:",
-            reply_markup=main_reply_keyboard(user_id, chat_id),
-        )
-        return
-
     if text == "⚙ Ops & Export":
         push_menu_state(chat_id, "ops_menu")
         await safe_send_html(
@@ -4569,199 +4774,6 @@ async def handle_text(
         )
         return
 
-    # Admin Panel & Sub-menus
-    if is_admin(user_id, chat_id):
-        global BOT_ENABLED, MAINTENANCE_MODE, NOTIF_STYLE, ACTIVE_THEME
-
-        if text == "🛡 Admin Panel":
-            push_menu_state(chat_id, "admin_menu")
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"{themed_box(sc('ADMIN AUTHORITY PANEL'))}",
-                reply_markup=admin_sub_keyboard(),
-            )
-            return
-
-        if text == "🎨 Themes":
-            push_menu_state(chat_id, "theme_menu")
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"{themed_box(sc('UI THEMES'), 'Current: ' + get_theme()['label'])}",
-                reply_markup=theme_sub_keyboard(),
-            )
-            return
-
-        theme_btn_map = {
-            "Theme: Obsidian": "obsidian",
-            "Theme: Minimal": "minimal",
-            "Theme: Cyber": "cyber",
-            "Theme: Royal": "royal",
-        }
-        if text in theme_btn_map:
-            ACTIVE_THEME = theme_btn_map[text]
-            save_setting_db("active_theme", ACTIVE_THEME)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"{themed_box(sc('THEME APPLIED'), get_theme()['label'])}",
-                reply_markup=theme_sub_keyboard(),
-            )
-            return
-
-        if text == "🔔 Notif & Demo":
-            push_menu_state(chat_id, "notif_menu")
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"{themed_box(sc('NOTIFICATIONS & DEMO'), 'Mode: ' + NOTIF_STYLE)}",
-                reply_markup=notif_demo_sub_keyboard(),
-            )
-            return
-
-        mode_btn_map = {
-            "Mode: Detailed": "detailed",
-            "Mode: Compact": "compact",
-            "Mode: Alerts Only": "alerts_only",
-            "Mode: Digest": "digest",
-        }
-        if text in mode_btn_map:
-            NOTIF_STYLE = mode_btn_map[text]
-            save_setting_db("notif_style", NOTIF_STYLE)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"Notification mode set to <b>{esc(NOTIF_STYLE)}</b>.",
-                reply_markup=notif_demo_sub_keyboard(),
-            )
-            return
-
-        if text == "Demo: 2h Down":
-            await run_demo_alert(context.bot, chat_id, "2h")
-            return
-        if text == "Demo: 10h Down":
-            await run_demo_alert(context.bot, chat_id, "10h")
-            return
-        if text == "Demo: 1d Down":
-            await run_demo_alert(context.bot, chat_id, "1d")
-            return
-        if text == "Demo: Recovered":
-            await run_demo_alert(context.bot, chat_id, "recovered")
-            return
-
-        if text == "⏱ Sync Interval":
-            AWAITING_INPUT[chat_id] = {"action": "admin_sync_sec"}
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"Current interval: <b>{REFRESH_INTERVAL_SEC}s</b>. Naya interval (15–3600s) bhejein:",
-                reply_markup=admin_sub_keyboard(),
-            )
-            return
-
-        if text == "🛠 Maintenance":
-            MAINTENANCE_MODE = not MAINTENANCE_MODE
-            save_setting_db("maint_mode", "1" if MAINTENANCE_MODE else "0")
-            AWAITING_INPUT[chat_id] = {"action": "admin_maint_msg"}
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"Maintenance mode: <b>{'ON' if MAINTENANCE_MODE else 'OFF'}</b>.\n"
-                "Naya maintenance message bhejein (ya <b>⬅ Back</b> dabayein):",
-                reply_markup=admin_sub_keyboard(),
-            )
-            return
-
-        if text == "⚡ Bot ON/OFF":
-            BOT_ENABLED = not BOT_ENABLED
-            save_setting_db("bot_enabled", "1" if BOT_ENABLED else "0")
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"Bot global state: <b>{'ENABLED (ON)' if BOT_ENABLED else 'DISABLED (OFF)'}</b>.",
-                reply_markup=admin_sub_keyboard(),
-            )
-            return
-
-        if text == "🧹 Clear Alerts":
-            clear_all_alerts_for_chat(chat_id)
-            DIGEST_QUEUE.pop(chat_id, None)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                "Sabhi sent stage alerts aur digest queue clear kar diye gaye hain.",
-                reply_markup=admin_sub_keyboard(),
-            )
-            return
-
-        if text == "🤖 AI Patch & Logs":
-            push_menu_state(chat_id, "patch_menu")
-            err_src = LAST_ERROR_LOG.get("source") or "None"
-            err_msg = LAST_ERROR_LOG.get("error") or "No error logged"
-            patch_sum = PENDING_AI_PATCH.get("summary") or "None"
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"{themed_box(sc('AI PATCH & ERROR LOGS'))}\n"
-                f"  ▸ Last Error : <code>{esc(err_src)}</code> — {esc(err_msg)}\n"
-                f"  ▸ Pending Fix: <code>{esc(patch_sum)}</code>",
-                reply_markup=ai_patch_sub_keyboard(),
-            )
-            return
-
-        if text == "🛠 Generate AI Fix":
-            ok, info = await asyncio.to_thread(prepare_ai_error_patch)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"  ▸ {'AI Fix Ready' if ok else 'Fix Note'}: <code>{esc(info)}</code>",
-                reply_markup=ai_patch_sub_keyboard(),
-            )
-            return
-
-        if text == "✅ Apply AI Patch":
-            ok, info = await asyncio.to_thread(apply_pending_ai_patch)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"  ▸ {'Applied' if ok else 'Blocked'}: <code>{esc(info)}</code>",
-                reply_markup=ai_patch_sub_keyboard(),
-            )
-            return
-
-        if text == "📋 Error & Patch Logs":
-            lines = [f"{themed_box(sc('ERROR & PATCH AUDIT'))}"]
-            if LAST_ERROR_LOG:
-                lines.append(
-                    f"  ▸ Last Err ({esc(LAST_ERROR_LOG.get('time',''))}): "
-                    f"<code>{esc(LAST_ERROR_LOG.get('source',''))}</code> — {esc(LAST_ERROR_LOG.get('error',''))}"
-                )
-            else:
-                lines.append("  ▸ Koi error log nahi hai.")
-            for rec in reversed(PATCH_HISTORY[-6:]):
-                lines.append(
-                    f"  • [{esc(rec.get('action',''))}] {esc(rec.get('summary',''))} "
-                    f"(<code>{esc(os.path.basename(rec.get('backup','')))}</code>)"
-                )
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                "\n".join(lines),
-                reply_markup=ai_patch_sub_keyboard(),
-            )
-            return
-
-        if text == "↩ Rollback Backup":
-            ok, info = await asyncio.to_thread(rollback_latest_backup)
-            await safe_send_html(
-                context.bot,
-                chat_id,
-                f"  ▸ {esc(info)}",
-                reply_markup=admin_sub_keyboard(),
-            )
-            return
-
     await safe_send_html(
         context.bot,
         chat_id,
@@ -4806,7 +4818,7 @@ def main() -> None:
     app.add_handler(CommandHandler("menu", cmd_start))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    logger.info("%s Ultra Telemetry Bot starting...", CLIENT_NAME)
+    logger.info("%s Telemetry Bot starting...", CLIENT_NAME)
     app.run_polling(drop_pending_updates=True)
 
 
